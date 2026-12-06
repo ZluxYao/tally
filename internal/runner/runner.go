@@ -8,6 +8,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -30,7 +31,18 @@ const (
 	// 厂商软件插一手都有可能），而掉出去之后推帧照样被收下、照样回 ACK。
 	// 所以宁可每隔几秒多花几条读命令，也不要让屏幕黑着而没人知道。
 	defaultVerifyEvery = 5 * time.Second
+
+	// maxConsecutiveFails 是连续多少次推帧 / 核对失败后认定设备句柄已经死了。
+	//
+	// 不能只计数不退出：macOS 上键盘睡眠、USB 重新枚举之后，旧句柄每次写都回
+	// 「Device is disconnected」，而循环只在原地计数，外层永远等不到它返回，
+	// 也就永远不会重新枚举、重新打开设备 —— 键盘醒了屏幕却一直黑着。
+	// 15fps 下 30 次约两秒：偶发一两次写失败不至于触发整套重新接管。
+	maxConsecutiveFails = 30
 )
+
+// ErrDeviceLost 表示设备连续失败太多次，渲染循环已放弃当前句柄，调用方应重新打开设备。
+var ErrDeviceLost = errors.New("设备连续失败，放弃当前句柄等待重新接管")
 
 // Options 是渲染循环的可调项，零值都有合理默认。
 type Options struct {
@@ -72,6 +84,8 @@ type Runner struct {
 	// last 是上一帧真正推上屏的像素，用来去重。
 	// nil 表示「不确定屏上是什么」，下一帧必推。
 	last []core.RGB
+	// fails 是连续失败次数，任何一次成功的推帧或核对都会清零。
+	fails int
 }
 
 // New 建一条渲染循环。
@@ -97,12 +111,12 @@ func New(agg *core.Aggregator, sink device.Sink, opt Options) *Runner {
 	}
 }
 
-// Run 跑渲染循环，直到 ctx 被取消。
+// Run 跑渲染循环，直到 ctx 被取消或设备连续失败。
 //
-// ctx 取消是正常退出路径（Ctrl-C、关窗口），所以返回 nil 而不是 ctx.Err()——
-// 调用方不该为了区分「正常停」和「真出错」去判断错误类型。
-// 推帧和核对的失败不会中断循环：设备可能只是临时拔掉了，计数器会记下来，
-// 插回去就自己恢复。
+// ctx 取消是正常退出路径（Ctrl-C、关窗口），返回 nil。
+// 偶发的推帧和核对失败不会中断循环；连续失败 maxConsecutiveFails 次返回
+// ErrDeviceLost，交给调用方关掉旧句柄、重新枚举打开 —— 拔插和睡眠唤醒之后
+// 旧句柄不会自己好起来。
 func (r *Runner) Run(ctx context.Context) error {
 	tick := time.NewTicker(time.Second / time.Duration(r.opt.FPS))
 	defer tick.Stop()
@@ -121,8 +135,18 @@ func (r *Runner) Run(ctx context.Context) error {
 				r.verify(ctx)
 			}
 			r.step(ctx, now)
+			if r.lost() {
+				return ErrDeviceLost
+			}
 		}
 	}
+}
+
+// lost 判断是否已经连续失败到该放弃当前句柄。
+func (r *Runner) lost() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fails >= maxConsecutiveFails
 }
 
 // verify 跟设备核对一次状态。
@@ -135,6 +159,9 @@ func (r *Runner) verify(ctx context.Context) {
 	if err != nil {
 		r.stats.VerifyErrs++
 		r.stats.LastErr = err.Error()
+		r.fails++
+	} else {
+		r.fails = 0
 	}
 	// 核对之后一律把去重缓存作废。
 	//
@@ -179,8 +206,10 @@ func (r *Runner) step(ctx context.Context, now time.Time) {
 		r.stats.LastErr = err.Error()
 		// 这一帧并没真的上屏，把缓存作废，免得下一轮以为「和屏上一样」而跳过
 		r.last = nil
+		r.fails++
 		return
 	}
+	r.fails = 0
 	r.stats.Pushes++
 	r.stats.LastPushAt = now
 	r.stats.LastLit = lit(f.Pix)

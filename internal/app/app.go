@@ -164,7 +164,9 @@ func drive(ctx context.Context, agg *core.Aggregator, vault device.Vault, store 
 		log.Printf("已接管键盘")
 		r := runner.New(agg, kb, runner.Options{Rules: store})
 		scr.attach(kb, r)
-		_ = r.Run(ctx)
+		if err := r.Run(ctx); err != nil {
+			log.Printf("键盘失联，准备重新接管: %v", err)
+		}
 
 		// 先摘掉再还原：还原期间界面要是来改亮度，写进去的值会被还原覆盖掉，
 		// 或者反过来把还原好的配置又改乱
