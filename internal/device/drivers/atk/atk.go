@@ -412,6 +412,27 @@ func (k *Keyboard) await(seq uint16, deadline time.Time) ([]byte, error) {
 	}
 }
 
+// SetBrightness 改亮度并立刻写进设备。
+func (k *Keyboard) SetBrightness(b uint8) error {
+	if b == 0 || b > 100 {
+		return fmt.Errorf("亮度 %d 超出范围，要在 1 到 100 之间", b)
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.brightness = b
+	if k.dev == nil {
+		return nil
+	}
+	cfg, err := k.readConfig()
+	if err != nil {
+		return fmt.Errorf("读键盘配置失败: %w", err)
+	}
+	if err := k.takeOver(cfg); err != nil {
+		return fmt.Errorf("写入亮度失败: %w", err)
+	}
+	return nil
+}
+
 // Retakes 返回至今抢回设备的次数，给诊断端点用。
 func (k *Keyboard) Retakes() int {
 	k.mu.Lock()

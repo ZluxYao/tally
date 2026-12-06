@@ -14,14 +14,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/ZluxYao/tally/internal/keys"
+	"github.com/ZluxYao/tally/internal/rules"
 )
 
 const (
-	// DefaultPort 是本地 HTTP 入口的默认端口。
+	// DefaultPort 是本地 HTTP 入口的默认端口，界面也开在这个端口上。
 	//
-	// 挑一个高位且冷门的号：这个端口会被烘进每一个已安装的 hook，
-	// 一旦撞上别的开发服务器（3000 / 5173 / 8080 这类）就得改端口重装所有 hook。
-	DefaultPort = 38510
+	// 这个端口会被烘进每一个已安装的 hook，改它就得重装所有 hook。
+	// 撞上别的程序时在配置文件里改 port。
+	DefaultPort = 3456
 
 	// DefaultBrightness 是接管设备后使用的亮度（0..255 的百分比语义由驱动解释）。
 	DefaultBrightness = 75
@@ -30,6 +33,8 @@ const (
 // 配置目录下的文件名。
 const (
 	configFile = "config.json"
+	keysFile   = "keys.json"
+	rulesFile  = "rules.json"
 	vaultFile  = "vault.json"
 )
 
@@ -125,6 +130,85 @@ func Save(c Config) error {
 	}
 	if err := writeAtomic(path, append(data, '\n')); err != nil {
 		return fmt.Errorf("保存配置失败: %w", err)
+	}
+	return nil
+}
+
+// LoadRules 读取显示规则。文件不存在时返回开箱预设，不落盘 ——
+// 没改过规则的用户，以后预设调整了能自动跟上。
+//
+// 规则单独一个文件而不是塞进 Config：Config 的字段必须可比较（见它的注释），
+// 而规则是一张表。
+func LoadRules() (rules.Set, error) {
+	path, err := filePath(rulesFile)
+	if err != nil {
+		return rules.Set{}, err
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return rules.Default(), nil
+	}
+	if err != nil {
+		return rules.Set{}, fmt.Errorf("读取规则文件 %s 失败: %w", path, err)
+	}
+	var set rules.Set
+	if err := json.Unmarshal(data, &set); err != nil {
+		return rules.Set{}, fmt.Errorf("规则文件 %s 有问题（改正它，或者删掉让 tally 用回预设）: %w", path, err)
+	}
+	return set, nil
+}
+
+// SaveRules 把显示规则原子地写回磁盘。
+func SaveRules(set rules.Set) error {
+	path, err := filePath(rulesFile)
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(set, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化规则失败: %w", err)
+	}
+	if err := writeAtomic(path, append(data, '\n')); err != nil {
+		return fmt.Errorf("保存规则失败: %w", err)
+	}
+	return nil
+}
+
+// LoadKeys 读取实体按键的绑定。文件不存在时返回开箱绑定，不落盘，道理同 LoadRules。
+func LoadKeys() ([]keys.Binding, error) {
+	path, err := filePath(keysFile)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return keys.Default(), nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取按键文件 %s 失败: %w", path, err)
+	}
+	var b []keys.Binding
+	if err := json.Unmarshal(data, &b); err != nil {
+		return nil, fmt.Errorf("按键文件 %s 有问题（改正它，或者删掉让 tally 用回默认）: %w", path, err)
+	}
+	if b, err = keys.Validate(b); err != nil {
+		return nil, fmt.Errorf("按键文件 %s 有问题（改正它，或者删掉让 tally 用回默认）: %w", path, err)
+	}
+	return b, nil
+}
+
+// SaveKeys 把实体按键的绑定原子地写回磁盘。
+func SaveKeys(b []keys.Binding) error {
+	path, err := filePath(keysFile)
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return fmt.Errorf("序列化按键绑定失败: %w", err)
+	}
+	if err := writeAtomic(path, append(data, '\n')); err != nil {
+		return fmt.Errorf("保存按键绑定失败: %w", err)
 	}
 	return nil
 }

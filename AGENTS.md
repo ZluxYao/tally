@@ -40,18 +40,19 @@ cmd/tally/              桌面应用（Wails 外壳）
 cmd/tallyd/             无头守护进程（Linux / 调试 / CI）
 internal/core/          event · bus · aggregator · intent —— 项目的中间语言
 internal/rules/         事件 → 意图 的映射，以及开箱预设
+internal/keys/          实体按键：监听 F13–F24，按住说话 / 发快捷键 / 运行命令（和显示链路方向相反，不 import 内部包）
 internal/render/        canvas · 参数化动画 · fit（按设备能力缩放降级）
 internal/device/        Sink 接口 + Caps
 internal/device/hid/    hidapi 封装 ← 唯一的 cgo 边界
 internal/device/drivers/  atk · qmkraw · tallynative · fake
 internal/source/        Source 接口
-internal/source/ingest/   本地 HTTP 入口：hook 打进来
-internal/source/pollers/  CI、系统指标等轮询型来源
-internal/api/           本地 HTTP/JSON API（UI 和 hook 共用）
-internal/config/        配置读写 + 设备原始配置保险库
-internal/autostart/     开机自启（按平台分文件）
-internal/singleton/     单实例（端口即锁）
-frontend/               前端源码
+internal/source/pollers/  CI、系统指标等轮询型来源（还没有）
+internal/api/           本地 HTTP/JSON API + 托管界面（UI 和 hook 共用一个端口，默认 3456）
+internal/app/           tallyd 和桌面版共用的启动逻辑
+internal/runner/        渲染循环 + 诊断计数器
+internal/config/        配置、显示规则、设备原始配置保险库、单实例（端口即锁）
+internal/autostart/     开机自启（按平台分文件，还没有）
+frontend/               界面源码 + **提交进仓库的 dist**（go:embed 进二进制）
 hooks/                  各 agent 的接入脚本
 tools/                  hid-sniffer.js 等辅助工具
 docs/                   架构、接入指南、决策记录、会话日志
@@ -153,8 +154,15 @@ go test ./...
 
 - 涉及平台分支的改动要交叉编一次：`$env:GOOS="linux"; go build ./...; Remove-Item Env:GOOS`
   （注意：带 cgo 的 HID 包交叉编不过，这是预期的，用 build tag 隔开）
-- 前端：`cd frontend; npm run lint; npm run build`
-- 桌面应用：`wails3 dev` / `wails3 build`
+- 前端：`cd frontend; npm run build`（含类型检查）。**`frontend/dist` 是提交进仓库的**，
+  Go 编译时把它嵌进二进制。改了 `frontend/src` 必须重新构建，并把新的 dist 和源码放在同一个提交里，
+  否则二进制里还是旧界面
+- 前端开发：先跑着一个 tally，再 `npm run dev`（端口 3457，`/v1` 转发到 3456）；
+  token 写在 `frontend/.env.local` 的 `VITE_TALLY_TOKEN` 里（已忽略，不进仓库）
+- 桌面版：`go build -tags production -trimpath -ldflags="-s -w -H windowsgui" -o bin/tally.exe ./cmd/tally`
+  （macOS 去掉 `-H windowsgui`）。窗口里显示的就是本地端口上的界面，不用 Wails 的绑定和资源服务
+- 动画只在 `internal/render` 里定义一次。界面上的镜像和预览都是后端渲染好的帧，
+  **不要在前端再实现一遍转圈或对号**，两边迟早会画得不一样
 
 **没有真设备时用 `fake` sink 开发**，别因为手上没那把键盘就不写测试。
 

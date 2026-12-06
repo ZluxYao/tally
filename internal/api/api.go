@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"strings"
@@ -22,6 +23,8 @@ import (
 	"time"
 
 	"github.com/ZluxYao/tally/internal/core"
+	"github.com/ZluxYao/tally/internal/keys"
+	"github.com/ZluxYao/tally/internal/rules"
 )
 
 // maxBodyBytes 是请求体上限。
@@ -60,6 +63,14 @@ type Options struct {
 	Device Diagnosable
 	// PingInterval 覆盖 SSE 心跳间隔，为 0 时用 defaultPingInterval。
 	PingInterval time.Duration
+	// Rules 是显示规则，可空（为空时规则相关端点回 503）。
+	Rules *rules.Store
+	// Screen 是屏幕那一侧的操作入口，可空。
+	Screen Screen
+	// Web 是界面的静态文件，可空（无界面构建）。
+	Web fs.FS
+	// Keys 是实体按键服务，可空（为空时按键端点回 503）。
+	Keys *keys.Service
 }
 
 // Server 是本地 API 服务。
@@ -72,6 +83,10 @@ type Server struct {
 	version      string
 	device       Diagnosable
 	pingInterval time.Duration
+	rules        *rules.Store
+	screen       Screen
+	keys         *keys.Service
+	web          http.Handler
 	startedAt    time.Time
 	srv          *http.Server
 
@@ -95,6 +110,10 @@ func New(opts Options) *Server {
 		version:      opts.Version,
 		device:       opts.Device,
 		pingInterval: ping,
+		rules:        opts.Rules,
+		screen:       opts.Screen,
+		keys:         opts.Keys,
+		web:          newWeb(opts.Web, opts.Token),
 		startedAt:    time.Now(),
 		lastSeen:     make(map[string]time.Time),
 	}
@@ -136,6 +155,18 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/state", s.authed(s.handleState))
 	mux.HandleFunc("GET /v1/stream", s.authed(s.handleStream))
 	mux.HandleFunc("GET /v1/diag", s.authed(s.handleDiag))
+	mux.HandleFunc("GET /v1/rules", s.authed(s.handleGetRules))
+	mux.HandleFunc("PUT /v1/rules", s.authed(s.handlePutRules))
+	mux.HandleFunc("POST /v1/demo", s.authed(s.handleDemo))
+	mux.HandleFunc("GET /v1/frame", s.authed(s.handleFrame))
+	mux.HandleFunc("POST /v1/preview", s.authed(s.handlePreview))
+	mux.HandleFunc("GET /v1/settings", s.authed(s.handleGetSettings))
+	mux.HandleFunc("PUT /v1/settings", s.authed(s.handlePutSettings))
+	mux.HandleFunc("GET /v1/keys", s.authed(s.handleGetKeys))
+	mux.HandleFunc("PUT /v1/keys", s.authed(s.handlePutKeys))
+	if s.web != nil {
+		mux.Handle("GET /", s.web)
+	}
 	return mux
 }
 

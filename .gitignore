@@ -5,7 +5,7 @@
 
 # 前端
 node_modules/
-/frontend/dist/
+
 
 # 运行时数据：配置、设备原始配置保险库、状态
 /config/
@@ -17,3 +17,6 @@ node_modules/
 
 .DS_Store
 Thumbs.db
+
+# 开发时给 vite 用的本地 token
+.env*.local

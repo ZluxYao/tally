@@ -34,8 +34,8 @@ const (
 
 // Options 是渲染循环的可调项，零值都有合理默认。
 type Options struct {
-	// Rules 是状态到意图的映射，零值用 rules.Default()。
-	Rules rules.Set
+	// Rules 是运行中的规则，界面改了这里立刻生效。为 nil 时用开箱预设。
+	Rules *rules.Store
 	// FPS 为 0 时按设备能力取，设备也没报就用 15。
 	FPS int
 	// VerifyEvery 为 0 时用 5 秒。
@@ -76,8 +76,8 @@ type Runner struct {
 
 // New 建一条渲染循环。
 func New(agg *core.Aggregator, sink device.Sink, opt Options) *Runner {
-	if opt.Rules.ByKind == nil {
-		opt.Rules = rules.Default()
+	if opt.Rules == nil {
+		opt.Rules = rules.NewStore(rules.Default(), nil)
 	}
 	if opt.FPS <= 0 {
 		if fps := sink.Caps().MaxFPS; fps > 0 {
@@ -147,13 +147,13 @@ func (r *Runner) verify(ctx context.Context) {
 // step 渲染并推一帧。
 func (r *Runner) step(ctx context.Context, now time.Time) {
 	agg := r.agg.Snapshot(now)
-	in := r.opt.Rules.Intent(agg)
+	in, since := r.opt.Rules.Resolve(agg, now)
 
 	// 动画相位从「这个状态开始的那一刻」算起，而不是从进程启动算起。
 	// 这样状态一变成 done，对号就是从头一笔笔画出来的，不会上来就是半截定格的样子。
 	var elapsed time.Duration
-	if !agg.Since.IsZero() {
-		elapsed = now.Sub(agg.Since)
+	if !since.IsZero() {
+		elapsed = now.Sub(since)
 	}
 
 	f := render.Render(in, r.sink.Caps(), elapsed)

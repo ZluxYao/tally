@@ -1,0 +1,311 @@
+// Package app 是 tallyd 和桌面版共用的启动逻辑：读配置、占端口、起 HTTP、接管键盘。
+//
+// 两个入口只差「有没有窗口」，核心必须是同一份，否则迟早出现
+// 「桌面版能亮、守护进程不亮」这种只在一边复现的问题。
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/ZluxYao/tally/internal/api"
+	"github.com/ZluxYao/tally/internal/config"
+	"github.com/ZluxYao/tally/internal/core"
+	"github.com/ZluxYao/tally/internal/device"
+	"github.com/ZluxYao/tally/internal/device/drivers/atk"
+	"github.com/ZluxYao/tally/internal/keys"
+	"github.com/ZluxYao/tally/internal/render"
+	"github.com/ZluxYao/tally/internal/rules"
+	"github.com/ZluxYao/tally/internal/runner"
+)
+
+// retryEvery 是没找到键盘时重新扫描的间隔。
+//
+// 进程不能因为「键盘还没插」就退出：开机自启时 USB 枚举经常比我们慢，
+// 2.4G 接收器更是要等键盘醒过来才报到。HTTP 入口先起来，hook 打过来的事件
+// 照收不误，键盘一出现就接上。
+const retryEvery = 3 * time.Second
+
+// previewFPS 是预览动画的帧率。
+const previewFPS = 15
+
+// fallbackCaps 是没连设备时界面镜像用的画布。
+// 取目前唯一支持的那块屏的规格；接入第二种设备后，这里要换成「上次连过的设备」。
+var fallbackCaps = device.Caps{Width: 6, Height: 6, Color: device.ColorRGB, MaxFPS: previewFPS}
+
+// App 是一个跑起来的 tally。
+type App struct {
+	url    string
+	srv    *api.Server
+	keys   *keys.Service
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	// failed 在 HTTP 入口异常退出时收到错误。
+	failed chan error
+}
+
+// Start 读配置、占端口、起 HTTP 入口，并在后台开始找键盘。
+// web 是界面的静态文件，传 nil 表示不带界面。
+func Start(version string, web fs.FS) (*App, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, err
+	}
+
+	// 先抢端口。端口就是单实例锁，抢不到说明已经有一个在跑，
+	// 这时候连设备都不能碰——两个进程同时往一块屏上推帧会互相把对方的配置改掉
+	ln, err := config.Acquire(cfg.Port)
+	if err != nil {
+		return nil, err
+	}
+
+	fail := func(err error) (*App, error) {
+		_ = ln.Close()
+		return nil, err
+	}
+
+	vault, err := config.OpenVault()
+	if err != nil {
+		return fail(err)
+	}
+	set, err := config.LoadRules()
+	if err != nil {
+		return fail(err)
+	}
+
+	bindings, err := config.LoadKeys()
+	if err != nil {
+		return fail(err)
+	}
+
+	agg := core.NewAggregator()
+	store := rules.NewStore(set, config.SaveRules)
+	scr := &screen{agg: agg, rules: store, cfg: cfg}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	a := &App{
+		url:    fmt.Sprintf("http://%s/", ln.Addr()),
+		cancel: cancel,
+		failed: make(chan error, 1),
+		keys:   keys.New(bindings, config.SaveKeys),
+	}
+	// 按键监听起不来（比如在还没实现的系统上）不影响屏幕，原因留给界面显示
+	if err := a.keys.Start(); err != nil {
+		log.Printf("实体按键不可用: %v", err)
+	}
+	a.srv = api.New(api.Options{
+		Aggregator: agg,
+		Token:      cfg.Token,
+		Version:    version,
+		Device:     scr,
+		Rules:      store,
+		Screen:     scr,
+		Web:        web,
+		Keys:       a.keys,
+	})
+
+	go func() {
+		// HTTP 入口挂了就没有事件来源了，接着跑只会让人以为一切正常，所以要报出去
+		if err := a.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			a.failed <- fmt.Errorf("HTTP 入口异常退出: %w", err)
+		}
+	}()
+
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		drive(ctx, agg, vault, store, scr)
+	}()
+
+	log.Printf("tally %s 已启动，界面和入口在 %s", version, a.url)
+	return a, nil
+}
+
+// URL 返回界面地址。
+func (a *App) URL() string { return a.url }
+
+// Failed 在 HTTP 入口异常退出时给出错误。
+func (a *App) Failed() <-chan error { return a.failed }
+
+// Stop 停掉一切，并等键盘还原完才返回。
+//
+// 必须等：不等的话进程先退了，键盘就停在「等外部帧」的模式上，是一块黑屏。
+func (a *App) Stop() {
+	// 先松开替用户按住的快捷键，再慢慢收拾别的，见 keys.Service.Stop
+	a.keys.Stop()
+	a.cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = a.srv.Shutdown(ctx)
+	a.wg.Wait()
+	log.Printf("tally 已退出")
+}
+
+// drive 找键盘、接管、跑渲染循环；键盘掉了就回头重新找，直到 ctx 取消。
+func drive(ctx context.Context, agg *core.Aggregator, vault device.Vault, store *rules.Store, scr *screen) {
+	for ctx.Err() == nil {
+		kb, err := atk.OpenFirst(ctx, vault, scr.Brightness())
+		if err != nil {
+			scr.detach(err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(retryEvery):
+			}
+			continue
+		}
+
+		log.Printf("已接管键盘")
+		r := runner.New(agg, kb, runner.Options{Rules: store})
+		scr.attach(kb, r)
+		_ = r.Run(ctx)
+
+		// 先摘掉再还原：还原期间界面要是来改亮度，写进去的值会被还原覆盖掉，
+		// 或者反过来把还原好的配置又改乱
+		scr.detach(errors.New("键盘已释放"))
+
+		// 还原用新的 context：走到这里多半是 ctx 已经取消了，
+		// 拿它去发还原命令会立刻失败，键盘就停在黑屏上
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := kb.Close(closeCtx, scr.restore()); err != nil {
+			log.Printf("释放键盘时出错: %v", err)
+		}
+		cancel()
+	}
+}
+
+// screen 把「当前接管着的设备」包成一个总是可用的对象，同时充当
+// api.Diagnosable 和 api.Screen。
+//
+// api.Server 在启动时就要拿到它，而键盘可能几秒后才出现、中途还会拔掉重插。
+// 直接把驱动交给 api 的话，「还没找到键盘」这个最常见的状态就没处表达了。
+type screen struct {
+	agg   *core.Aggregator
+	rules *rules.Store
+
+	mu      sync.Mutex
+	cfg     config.Config
+	kb      *atk.Keyboard
+	runner  *runner.Runner
+	waiting error
+}
+
+func (s *screen) attach(kb *atk.Keyboard, r *runner.Runner) {
+	s.mu.Lock()
+	s.kb, s.runner, s.waiting = kb, r, nil
+	s.mu.Unlock()
+}
+
+func (s *screen) detach(why error) {
+	s.mu.Lock()
+	s.kb, s.runner, s.waiting = nil, nil, why
+	s.mu.Unlock()
+}
+
+func (s *screen) restore() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Restore
+}
+
+// Diag 实现 api.Diagnosable。
+func (s *screen) Diag() map[string]any {
+	s.mu.Lock()
+	r, waiting := s.runner, s.waiting
+	s.mu.Unlock()
+
+	if r != nil {
+		d := r.Diag()
+		d["connected"] = true
+		return d
+	}
+	out := map[string]any{"connected": false}
+	if waiting != nil {
+		out["reason"] = waiting.Error()
+	}
+	return out
+}
+
+// caps 返回当前画布规格，以及有没有连着设备。
+func (s *screen) caps() (device.Caps, bool) {
+	s.mu.Lock()
+	kb := s.kb
+	s.mu.Unlock()
+	if kb == nil {
+		return fallbackCaps, false
+	}
+	return kb.Caps(), true
+}
+
+// Frame 实现 api.Screen。
+//
+// 画面是按同一套规则现算的，不是从渲染循环里抄的最后一帧：
+// 这样没连键盘时界面上照样有镜像，而规则和动画只有一份，两边不会画得不一样。
+func (s *screen) Frame(now time.Time) (api.Picture, bool) {
+	caps, connected := s.caps()
+	in, since := s.rules.Resolve(s.agg.Snapshot(now), now)
+	var elapsed time.Duration
+	if !since.IsZero() {
+		elapsed = now.Sub(since)
+	}
+	return picture(render.Render(in, caps, elapsed)), connected
+}
+
+// Preview 实现 api.Screen。
+func (s *screen) Preview(in core.Intent) ([]api.Picture, time.Duration) {
+	caps, _ := s.caps()
+	interval := time.Second / previewFPS
+
+	loop := render.Loop(in)
+	if loop <= 0 {
+		return []api.Picture{picture(render.Render(in, caps, 0))}, interval
+	}
+	n := int(loop / interval)
+	frames := make([]api.Picture, 0, n)
+	for i := 0; i < n; i++ {
+		frames = append(frames, picture(render.Render(in, caps, time.Duration(i)*interval)))
+	}
+	return frames, interval
+}
+
+// Brightness 实现 api.Screen。
+func (s *screen) Brightness() uint8 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Brightness
+}
+
+// SetBrightness 实现 api.Screen。
+func (s *screen) SetBrightness(b uint8) error {
+	s.mu.Lock()
+	next := s.cfg
+	next.Brightness = b
+	kb := s.kb
+	s.mu.Unlock()
+
+	// 写盘和写设备都在锁外做：两样都是 I/O，持锁期间界面的每次轮询都会被卡住
+	if err := config.Save(next); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.cfg.Brightness = b
+	s.mu.Unlock()
+
+	if kb == nil {
+		return nil
+	}
+	if err := kb.SetBrightness(b); err != nil {
+		return &api.PartialError{Msg: "亮度已保存，但没能写进键盘，重新插一下键盘就会生效。原因：" + err.Error()}
+	}
+	return nil
+}
+
+func picture(f device.Frame) api.Picture {
+	return api.Picture{W: f.W, H: f.H, Pix: f.Pix}
+}

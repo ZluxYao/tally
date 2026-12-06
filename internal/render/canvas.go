@@ -84,48 +84,20 @@ func Ring(w, h int) [][2]int {
 	return out
 }
 
-// Polyline 在归一化坐标系（0..1）里画一条折线，只画前 frac 这一段。
+// Pattern 按顺序点亮设计网格（core.PatternGrid）上的格子，只点前 frac 这一部分。
 //
-// 按弧长走而不是按线段走，这样「一笔一笔画出来」的动画在转折处不会突然加速。
-func Polyline(f device.Frame, pts [][2]float64, frac float64, c core.RGB) {
-	if len(pts) < 2 || frac <= 0 {
-		return
-	}
-	if frac > 1 {
-		frac = 1
-	}
-
-	total := 0.0
-	for i := 1; i < len(pts); i++ {
-		total += dist(pts[i-1], pts[i])
-	}
-	if total == 0 {
-		return
-	}
-	want := total * frac
-
-	// 采样步长取网格的几分之一，保证相邻采样点落在相邻格子上，不会断线
-	step := 1.0 / (4.0 * float64(max(f.W, f.H)))
-	walked := 0.0
-	for i := 1; i < len(pts); i++ {
-		a, b := pts[i-1], pts[i]
-		seg := dist(a, b)
-		if seg == 0 {
-			continue
-		}
-		for s := 0.0; s <= seg; s += step {
-			if walked+s > want {
-				return
-			}
-			t := s / seg
-			x := a[0] + (b[0]-a[0])*t
-			y := a[1] + (b[1]-a[1])*t
-			Set(f, int(math.Round(x*float64(f.W-1))), int(math.Round(y*float64(f.H-1))), c)
-		}
-		walked += seg
+// 图案是一格一格定义的，而不是用线段算出来的：6x6 这种总共没几格的屏上，
+// 斜线公式落格时 x、y 各自舍入，常常多出一格台阶，对号就歪了；
+// 而且有些形状（比如对号中间那一竖）本来就不是由直线段组成的。
+// 网格和画布尺寸不同时按比例落格，形状不变、只是变粗或变细。
+func Pattern(f device.Frame, cells [][2]int, frac float64, c core.RGB) {
+	n := min(int(math.Ceil(frac*float64(len(cells)))), len(cells))
+	for _, p := range cells[:max(n, 0)] {
+		Set(f, toCanvas(p[0], f.W), toCanvas(p[1], f.H), c)
 	}
 }
 
-func dist(a, b [2]float64) float64 {
-	return math.Hypot(b[0]-a[0], b[1]-a[1])
+// toCanvas 把设计网格上的坐标换算到画布上。
+func toCanvas(v, size int) int {
+	return int(math.Round(float64(v) * float64(size-1) / float64(core.PatternGrid-1)))
 }
