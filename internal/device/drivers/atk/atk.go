@@ -1,0 +1,467 @@
+// Package atk 是 ATK GEAR 系列键盘点阵屏的驱动。
+//
+// 走的是厂商私有命令集（Tier 2），不是 QMK 通用 raw HID：虽然挂在同一个
+// usage page 0xFF60 / usage 0x61 上，报文格式却是 ATK 自己的一套。
+// 完整的线上格式、已知命令号和踩过的坑都在同目录的 PROTOCOL.md。
+package atk
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/ZluxYao/tally/internal/device"
+	"github.com/ZluxYao/tally/internal/device/hid"
+)
+
+// 设备识别。一把键盘会暴露好几个 HID 接口，必须同时按 usage page 和 usage 过滤，
+// 系统键盘那个接口（usage page 0x01）用户态读写会被拒。
+const (
+	vendorID  = 0x373b
+	usagePage = 0xff60
+	usage     = 0x61
+
+	pidWired    = 0x119b // 有线
+	pidWireless = 0x11ff // 2.4G 接收器
+)
+
+var productIDs = []uint16{pidWired, pidWireless}
+
+// 线上格式。
+const (
+	reportBytes  = 32   // 一条报文固定 32 字节，不足补零
+	headerBytes  = 8    // 头 8 字节，数据从第 8 字节开始
+	frameMagic   = 0xaa // 报文起始标记
+	statusOffset = 7    // 应答里的状态位
+	statusOK     = 0x55
+	statusReject = 0x0f // 没握手就发命令会收到这个
+
+	replyTimeout = 1200 * time.Millisecond
+)
+
+// 命令号。只列用得到的，完整清单见 PROTOCOL.md。
+const (
+	cmdHandshake   = 16 // 全局开关，必须先发
+	cmdReadConfig  = 20
+	cmdWriteConfig = 21
+	cmdWriteFrame  = 59
+	cmdEndSync     = 61
+)
+
+// 配置区共 64 字节，一条报文塞不下，要分三段读写。段的切分照抄厂商网页的抓包，
+// 换别的切法设备认不认没试过，也没必要试。
+const configSize = 64
+
+var configChunks = [][2]int{{0, 24}, {24, 24}, {48, 16}}
+
+// 配置区里点阵屏相关的几个字节。
+const (
+	offsetEffect     = 29 // 内置灯效编号
+	offsetMode       = 30 // 显示模式，6 = 收外部帧
+	offsetBrightness = 31 // 亮度 0-100
+	dotSectionEnd    = 38 // 点阵屏这一段的结束（不含）
+
+	modeExternal = 6
+	// modeFallback 是还原时的兜底模式。保险库里存的原始值本身可能就是 6
+	// （上一代实现被强杀后留在设备里的脏值），那时候只能退到一个普通内置模式，
+	// 总之不能把设备留在「等外部帧」的状态上——那就是一块黑屏。
+	modeFallback = 1
+
+	// defaultBrightness 是接管期间的默认亮度。
+	// 机器出厂值可能低到 14，那个亮度下点阵屏几乎看不见，所以接管时必须显式写一个。
+	defaultBrightness = 75
+)
+
+// 一帧 6x6，每格 RGB 三字节，共 108 字节，分 5 条报文发。
+const (
+	width      = 6
+	height     = 6
+	frameBytes = width * height * 3
+	frameChunk = 24
+)
+
+// Keyboard 是一把 ATK 键盘的点阵屏，实现 device.Sink。
+type Keyboard struct {
+	info       hid.Info
+	vault      device.Vault
+	brightness uint8
+
+	// mu 的粒度是「一次完整交互」而不是单次读写：一条命令是「发请求 + 等应答」
+	// 两步，只锁住其中一步，两个 goroutine 的应答就会串台（都在同一个
+	// 输入端点上排队，各自读到对方的那条）。
+	mu      sync.Mutex
+	dev     *hid.Device
+	seq     uint16
+	retakes int
+}
+
+var _ device.Sink = (*Keyboard)(nil)
+
+// New 按一个 HID 接口构造驱动，此时还没碰设备。brightness 传 0 用默认值。
+func New(info hid.Info, vault device.Vault, brightness uint8) *Keyboard {
+	if brightness == 0 || brightness > 100 {
+		brightness = defaultBrightness
+	}
+	return &Keyboard{info: info, vault: vault, brightness: brightness}
+}
+
+// ID 返回稳定标识。
+//
+// 不能用 info.Path：Windows 给 `\\?\HID#VID_...`、macOS 给 IOService 路径，
+// 格式不同而且重新插拔就变，拿它当保险库的键会导致每次插拔都认成一台新设备。
+func (k *Keyboard) ID() string {
+	serial := k.info.Serial
+	if serial == "" {
+		// 有的接口不报序列号。同型号只插一把的情况下这样够用，
+		// 真要插两把同型号再说，那时候得靠别的办法区分
+		serial = "default"
+	}
+	return fmt.Sprintf("atk-%04x-%s", k.info.ProductID, serial)
+}
+
+// Caps 返回设备能力。
+func (k *Keyboard) Caps() device.Caps {
+	return device.Caps{
+		Width:  width,
+		Height: height,
+		Color:  device.ColorRGB,
+		PerKey: false,
+		Text:   false,
+		// 15fps 是真机上验证过能稳定跑的帧率；更高没测过，不是测出来的上限
+		MaxFPS:   15,
+		Wireless: k.info.ProductID == pidWireless,
+	}
+}
+
+// Open 接管设备：握手、把原始配置存进保险库、切到外部帧模式。
+func (k *Keyboard) Open(ctx context.Context) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.dev != nil {
+		return nil
+	}
+
+	dev, err := hid.Open(k.info.Path)
+	if err != nil {
+		return err
+	}
+	k.dev = dev
+
+	fail := func(err error) error {
+		_ = k.dev.Close()
+		k.dev = nil
+		return err
+	}
+
+	// 16 号是全局开关。不先发它，后面每条命令都回 0x0F 被拒，
+	// 现象是「设备在、能打开、就是不理你」，很容易误判成接口选错了
+	if _, err := k.command(cmdHandshake, 0, nil, 0, true); err != nil {
+		return fail(fmt.Errorf("键盘握手失败: %w", err))
+	}
+
+	cfg, err := k.readConfig()
+	if err != nil {
+		return fail(fmt.Errorf("读键盘配置失败: %w", err))
+	}
+
+	// 先入保险库，再改设备。顺序不能颠倒：改了设备却没存下原值，
+	// 用户自己的亮度、灯效就永久丢了（Remember 对已有记录不覆盖，所以重复调用安全）
+	if err := k.vault.Remember(k.ID(), cfg); err != nil {
+		return fail(fmt.Errorf("保存键盘原始配置失败: %w", err))
+	}
+
+	if err := k.takeOver(cfg); err != nil {
+		return fail(fmt.Errorf("切换键盘到外部帧模式失败: %w", err))
+	}
+	return nil
+}
+
+// takeOver 把配置改成「收外部帧」。调用方须持锁。
+//
+// 只动模式和亮度两个字节，不碰 29 号灯效：目前没有证据说明内置灯效会盖掉外部帧，
+// 真机上多推几次就知道了，在那之前少改一个字节就少一处要还原的东西。
+func (k *Keyboard) takeOver(cfg []byte) error {
+	// 灯效清零是照搬前身项目在真机上点亮过的做法：内置灯效会不会盖掉外部帧没单独验证过，
+	// 但「不清零也能亮」同样没验证过，在拿到证据之前跟着已知能用的走
+	cfg[offsetEffect] = 0
+	cfg[offsetMode] = modeExternal
+	cfg[offsetBrightness] = k.brightness
+	return k.writeConfig(cfg)
+}
+
+// Show 推一帧。
+func (k *Keyboard) Show(ctx context.Context, f device.Frame) error {
+	if f.W != width || f.H != height || len(f.Pix) != width*height {
+		return fmt.Errorf("帧尺寸不对: 期望 %dx%d 共 %d 格，实际 %dx%d 共 %d 格",
+			width, height, width*height, f.W, f.H, len(f.Pix))
+	}
+
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.dev == nil {
+		return errors.New("键盘还没打开")
+	}
+
+	buf := make([]byte, frameBytes)
+	for i, c := range f.Pix {
+		buf[i*3], buf[i*3+1], buf[i*3+2] = c.R, c.G, c.B
+	}
+
+	for off := 0; off < frameBytes; off += frameChunk {
+		// 最后一包只有 12 字节有效数据，但长度字段照样填 24、后面补零：
+		// 厂商网页和前身项目都是这么发的，真机认这个；填 12 设备收不收没验证过
+		chunk := make([]byte, frameChunk)
+		copy(chunk, buf[off:min(off+frameChunk, frameBytes)])
+		// 推帧不等应答。一帧要发 5 条报文，每条都等一个来回的话单帧要几十毫秒，
+		// 帧率直接掉到个位数；不等应答的话一帧 5ms 左右
+		if _, err := k.command(cmdWriteFrame, uint16(off), chunk, frameChunk, false); err != nil {
+			return fmt.Errorf("推帧失败（偏移 %d）: %w", off, err)
+		}
+	}
+	return nil
+}
+
+// Verify 核对设备是否还在外部帧模式，掉出去了就抢回来。
+//
+// 这个方法不是点缀。设备自己退出模式 6 之后（睡醒重载配置、厂商软件插一手都有可能），
+// 推帧照样被收下、照样回 ACK、日志一片祥和，屏幕却是黑的。
+// 这种「成功地什么都没发生」只能靠主动核对发现——前身项目查了很久才明白这点。
+func (k *Keyboard) Verify(ctx context.Context) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.dev == nil {
+		return errors.New("键盘还没打开")
+	}
+
+	cfg, err := k.readConfig()
+	if err != nil {
+		return fmt.Errorf("核对键盘状态失败: %w", err)
+	}
+	if cfg[offsetMode] == modeExternal && cfg[offsetBrightness] == k.brightness {
+		return nil
+	}
+
+	k.retakes++
+	if err := k.takeOver(cfg); err != nil {
+		return fmt.Errorf("重新接管键盘失败: %w", err)
+	}
+	return nil
+}
+
+// Close 释放设备。restore 为真时把点阵屏那段配置还原成保险库里的原始值。
+func (k *Keyboard) Close(ctx context.Context, restore bool) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.dev == nil {
+		return nil
+	}
+
+	var errs []error
+	if restore {
+		if err := k.restore(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := k.dev.Close(); err != nil {
+		errs = append(errs, err)
+	}
+	k.dev = nil
+	return errors.Join(errs...)
+}
+
+// restore 把点阵屏那段配置贴回原始值。调用方须持锁。
+func (k *Keyboard) restore() error {
+	raw, ok, err := k.vault.Recall(k.ID())
+	if err != nil {
+		return fmt.Errorf("读键盘原始配置失败: %w", err)
+	}
+	// 没有记录就不猜。瞎写一个「看起来正常」的值等于替用户做决定
+	if !ok {
+		return nil
+	}
+	if len(raw) < configSize {
+		return fmt.Errorf("键盘原始配置长度不对: 期望 %d，实际 %d", configSize, len(raw))
+	}
+
+	cur, err := k.readConfig()
+	if err != nil {
+		return fmt.Errorf("读键盘当前配置失败: %w", err)
+	}
+	// 已经不在外部帧模式，说明别的东西接管了设备，这时候写回去等于把人家顶掉
+	if cur[offsetMode] != modeExternal {
+		return nil
+	}
+
+	// 只贴回点阵屏那一段，不整块覆盖 64 字节：按键映射、回报率这些
+	// 可能在我们接管期间被用户用厂商软件改过，整块写会把那些改动抹掉
+	copy(cur[offsetEffect:dotSectionEnd], raw[offsetEffect:dotSectionEnd])
+
+	if cur[offsetMode] == modeExternal {
+		cur[offsetMode] = modeFallback
+	}
+	if cur[offsetBrightness] == 0 {
+		cur[offsetBrightness] = defaultBrightness
+	}
+	return k.writeConfig(cur)
+}
+
+// readConfig 读回完整 64 字节配置。调用方须持锁。
+func (k *Keyboard) readConfig() ([]byte, error) {
+	cfg := make([]byte, configSize)
+	for _, c := range configChunks {
+		addr, n := c[0], c[1]
+		reply, err := k.command(cmdReadConfig, uint16(addr), nil, byte(n), true)
+		if err != nil {
+			return nil, fmt.Errorf("读配置段 %d 失败: %w", addr, err)
+		}
+		if len(reply) < headerBytes+n {
+			return nil, fmt.Errorf("配置段 %d 的应答太短: 期望 %d 字节，实际 %d", addr, headerBytes+n, len(reply))
+		}
+		copy(cfg[addr:addr+n], reply[headerBytes:headerBytes+n])
+	}
+	return cfg, nil
+}
+
+// writeConfig 写回完整 64 字节配置。调用方须持锁。
+func (k *Keyboard) writeConfig(cfg []byte) error {
+	if len(cfg) != configSize {
+		return fmt.Errorf("配置长度不对: 期望 %d，实际 %d", configSize, len(cfg))
+	}
+	// 写配置前先发 61（结束点阵同步）。前身项目每次写配置前都发，真机上一直这么跑；
+	// 不发的话设备在推帧状态下收不收配置写入没验证过，这条命令便宜，没理由省
+	if _, err := k.command(cmdEndSync, 0, nil, 0, true); err != nil {
+		return fmt.Errorf("结束点阵同步失败: %w", err)
+	}
+	for _, c := range configChunks {
+		addr, n := c[0], c[1]
+		if _, err := k.command(cmdWriteConfig, uint16(addr), cfg[addr:addr+n], byte(n), true); err != nil {
+			return fmt.Errorf("写配置段 %d 失败: %w", addr, err)
+		}
+	}
+	return nil
+}
+
+// command 发一条命令。wantReply 为假时发完就返回。调用方须持锁。
+func (k *Keyboard) command(cmd byte, address uint16, payload []byte, length byte, wantReply bool) ([]byte, error) {
+	k.seq++
+	if k.seq == 0 {
+		k.seq = 1
+	}
+	seq := k.seq
+
+	// 多出来的第一个字节是 report id，hidapi 要求的，不算在 32 字节报文里。
+	// 算错长度的话 Windows 直接返回参数错误、包根本没发出去，看着像设备不理你
+	report := make([]byte, reportBytes+1)
+	report[1] = frameMagic
+	report[2] = cmd
+	binary.LittleEndian.PutUint16(report[3:5], address)
+	report[5] = length
+	binary.LittleEndian.PutUint16(report[6:8], seq)
+	// report[8] 是状态位，请求方向固定填 0
+	copy(report[1+headerBytes:], payload)
+
+	if err := k.dev.Write(report); err != nil {
+		return nil, err
+	}
+	if !wantReply {
+		return nil, nil
+	}
+	return k.await(seq, time.Now().Add(replyTimeout))
+}
+
+// await 等一条序号匹配的应答。调用方须持锁。
+func (k *Keyboard) await(seq uint16, deadline time.Time) ([]byte, error) {
+	buf := make([]byte, reportBytes+1)
+	for {
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			return nil, fmt.Errorf("等键盘应答超时（命令序号 %d）", seq)
+		}
+		n, err := k.dev.Read(buf, remain)
+		if err != nil {
+			if errors.Is(err, hid.ErrTimeout) {
+				continue
+			}
+			return nil, err
+		}
+
+		msg := buf[:n]
+		// 有的接口会在报文最前面多带一个 0 字节（report id 原样回传），剥掉
+		if len(msg) > 1 && msg[0] == 0 && msg[1] == frameMagic {
+			msg = msg[1:]
+		}
+		if len(msg) < headerBytes || msg[0] != frameMagic {
+			continue
+		}
+		// 设备会主动推报文（刚打开时的设备信息就是一条），序号对不上就不是给我们的。
+		// 不做这个过滤的话，第一条命令十有八九读到那条推送然后报「状态不对」
+		if binary.LittleEndian.Uint16(msg[5:7]) != seq {
+			continue
+		}
+		if msg[statusOffset] != statusOK {
+			if msg[statusOffset] == statusReject {
+				return nil, fmt.Errorf("键盘拒绝了命令 %d，通常是没先握手", msg[1])
+			}
+			return nil, fmt.Errorf("键盘拒绝了命令 %d（状态 0x%02x）", msg[1], msg[statusOffset])
+		}
+		return msg, nil
+	}
+}
+
+// Retakes 返回至今抢回设备的次数，给诊断端点用。
+func (k *Keyboard) Retakes() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.retakes
+}
+
+// Info 返回底层 HID 接口信息，给诊断端点用。
+func (k *Keyboard) Info() hid.Info { return k.info }
+
+// Discover 列出所有候选的 ATK 接口。
+func Discover() ([]hid.Info, error) {
+	all, err := hid.Enumerate()
+	if err != nil {
+		return nil, err
+	}
+	var out []hid.Info
+	for _, i := range all {
+		if i.VendorID != vendorID || i.UsagePage != usagePage || i.Usage != usage {
+			continue
+		}
+		if !slices.Contains(productIDs, i.ProductID) {
+			continue
+		}
+		out = append(out, i)
+	}
+	return out, nil
+}
+
+// OpenFirst 打开第一把能握手成功的 ATK 键盘。
+//
+// 为什么要逐个试：同一把键盘可能同时暴露有线口和 2.4G 接收器两套
+// 0xFF60/0x61 接口，光看描述符分不出哪个真的收命令，只能握手一下看谁应答。
+func OpenFirst(ctx context.Context, vault device.Vault, brightness uint8) (*Keyboard, error) {
+	cands, err := Discover()
+	if err != nil {
+		return nil, err
+	}
+	if len(cands) == 0 {
+		return nil, errors.New("没找到 ATK 键盘，确认已连接、且没有被厂商软件独占")
+	}
+
+	var errs []error
+	for _, info := range cands {
+		k := New(info, vault, brightness)
+		if err := k.Open(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", info.Path, err))
+			continue
+		}
+		return k, nil
+	}
+	return nil, fmt.Errorf("找到 %d 个 ATK 接口，但都没能握手成功: %w", len(cands), errors.Join(errs...))
+}

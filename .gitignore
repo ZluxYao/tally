@@ -1,0 +1,19 @@
+# 构建产物
+/bin/
+/dist/
+/build/bin/
+
+# 前端
+node_modules/
+/frontend/dist/
+
+# 运行时数据：配置、设备原始配置保险库、状态
+/config/
+/state/
+*.log
+
+# 逆向用的厂商网页包等素材，只在本地留，不进仓库
+/research/
+
+.DS_Store
+Thumbs.db

@@ -1,0 +1,274 @@
+// Package runner 是渲染循环：取聚合快照 → 套规则 → 渲染 → 推帧，顺带定期跟设备核对。
+//
+// 单独成一个包而不是塞进 cmd/tallyd，是因为这里攒着整个项目最值钱的那几个计数器。
+// 设备类故障的典型形态不是报错，而是「成功地什么都没发生」——每条命令都回 ACK、
+// 日志一片祥和，屏幕却是黑的。能把这种故障认出来，全靠这里记下的
+// 「循环跑了几轮 / 真推了几帧 / 被去重跳过几帧 / 最后一帧点亮了几格」。
+package runner
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ZluxYao/tally/internal/core"
+	"github.com/ZluxYao/tally/internal/device"
+	"github.com/ZluxYao/tally/internal/render"
+	"github.com/ZluxYao/tally/internal/rules"
+)
+
+const (
+	// defaultFPS 是设备没报刷新上限时的兜底帧率。
+	defaultFPS = 15
+
+	// defaultVerifyEvery 是跟设备核对状态的间隔。
+	//
+	// 不能只在接管那一刻核对一次。设备会自己掉出被接管的状态（睡醒重载配置、
+	// 厂商软件插一手都有可能），而掉出去之后推帧照样被收下、照样回 ACK。
+	// 所以宁可每隔几秒多花几条读命令，也不要让屏幕黑着而没人知道。
+	defaultVerifyEvery = 5 * time.Second
+)
+
+// Options 是渲染循环的可调项，零值都有合理默认。
+type Options struct {
+	// Rules 是状态到意图的映射，零值用 rules.Default()。
+	Rules rules.Set
+	// FPS 为 0 时按设备能力取，设备也没报就用 15。
+	FPS int
+	// VerifyEvery 为 0 时用 5 秒。
+	VerifyEvery time.Duration
+}
+
+// Stats 是渲染循环的运行计数，给诊断端点用。
+type Stats struct {
+	StartedAt  time.Time
+	Ticks      int64
+	Pushes     int64
+	Deduped    int64
+	Verifies   int64
+	PushErrs   int64
+	VerifyErrs int64
+	LastKind   core.Kind
+	LastPushAt time.Time
+	// LastLit 是最后一帧点亮了多少格。
+	//
+	// 这个数字看着无聊，但它是唯一能从外面分辨「在推一帧黑屏」和
+	// 「在推一帧有内容的画面」的证据。前身项目正是靠它发现状态一直是 idle 的。
+	LastLit int
+	LastErr string
+}
+
+// Runner 是一条渲染循环。一个 Runner 对应一台设备。
+type Runner struct {
+	agg  *core.Aggregator
+	sink device.Sink
+	opt  Options
+
+	mu    sync.Mutex
+	stats Stats
+	// last 是上一帧真正推上屏的像素，用来去重。
+	// nil 表示「不确定屏上是什么」，下一帧必推。
+	last []core.RGB
+}
+
+// New 建一条渲染循环。
+func New(agg *core.Aggregator, sink device.Sink, opt Options) *Runner {
+	if opt.Rules.ByKind == nil {
+		opt.Rules = rules.Default()
+	}
+	if opt.FPS <= 0 {
+		if fps := sink.Caps().MaxFPS; fps > 0 {
+			opt.FPS = fps
+		} else {
+			opt.FPS = defaultFPS
+		}
+	}
+	if opt.VerifyEvery <= 0 {
+		opt.VerifyEvery = defaultVerifyEvery
+	}
+	return &Runner{
+		agg:   agg,
+		sink:  sink,
+		opt:   opt,
+		stats: Stats{StartedAt: time.Now()},
+	}
+}
+
+// Run 跑渲染循环，直到 ctx 被取消。
+//
+// ctx 取消是正常退出路径（Ctrl-C、关窗口），所以返回 nil 而不是 ctx.Err()——
+// 调用方不该为了区分「正常停」和「真出错」去判断错误类型。
+// 推帧和核对的失败不会中断循环：设备可能只是临时拔掉了，计数器会记下来，
+// 插回去就自己恢复。
+func (r *Runner) Run(ctx context.Context) error {
+	tick := time.NewTicker(time.Second / time.Duration(r.opt.FPS))
+	defer tick.Stop()
+
+	// 立刻核对一次，不等第一个间隔：接管之后到第一帧之间如果设备已经掉出去了，
+	// 用户看到的就是一块黑屏，而那正是最容易让人以为「这软件根本没用」的时刻
+	nextVerify := time.Now()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case now := <-tick.C:
+			if !now.Before(nextVerify) {
+				nextVerify = now.Add(r.opt.VerifyEvery)
+				r.verify(ctx)
+			}
+			r.step(ctx, now)
+		}
+	}
+}
+
+// verify 跟设备核对一次状态。
+func (r *Runner) verify(ctx context.Context) {
+	err := r.sink.Verify(ctx)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stats.Verifies++
+	if err != nil {
+		r.stats.VerifyErrs++
+		r.stats.LastErr = err.Error()
+	}
+	// 核对之后一律把去重缓存作废。
+	//
+	// 设备可能刚刚被 Verify 内部重新接管过，屏上的画面已经没了。
+	// 这时候要是因为「要推的帧和上次一样」而跳过，屏幕就一直黑着，
+	// 而计数器里 Ticks 在涨、错误是零——最难查的那种故障。宁可多推一帧。
+	r.last = nil
+}
+
+// step 渲染并推一帧。
+func (r *Runner) step(ctx context.Context, now time.Time) {
+	agg := r.agg.Snapshot(now)
+	in := r.opt.Rules.Intent(agg)
+
+	// 动画相位从「这个状态开始的那一刻」算起，而不是从进程启动算起。
+	// 这样状态一变成 done，对号就是从头一笔笔画出来的，不会上来就是半截定格的样子。
+	var elapsed time.Duration
+	if !agg.Since.IsZero() {
+		elapsed = now.Sub(agg.Since)
+	}
+
+	f := render.Render(in, r.sink.Caps(), elapsed)
+
+	r.mu.Lock()
+	r.stats.Ticks++
+	r.stats.LastKind = agg.Kind
+	if slices.Equal(r.last, f.Pix) {
+		r.stats.Deduped++
+		r.mu.Unlock()
+		return
+	}
+	r.last = slices.Clone(f.Pix)
+	r.mu.Unlock()
+
+	// 推帧放在锁外：持锁期间不做 I/O
+	err := r.sink.Show(ctx, f)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err != nil {
+		r.stats.PushErrs++
+		r.stats.LastErr = err.Error()
+		// 这一帧并没真的上屏，把缓存作废，免得下一轮以为「和屏上一样」而跳过
+		r.last = nil
+		return
+	}
+	r.stats.Pushes++
+	r.stats.LastPushAt = now
+	r.stats.LastLit = lit(f.Pix)
+}
+
+// Stats 返回当前运行计数的快照。
+func (r *Runner) Stats() Stats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stats
+}
+
+// Diag 返回诊断信息，供 HTTP 诊断端点注入。
+//
+// 键用 ASCII，值里的文字说明用中文：键要能被脚本直接取，说明是给人看的。
+func (r *Runner) Diag() map[string]any {
+	st := r.Stats()
+	caps := r.sink.Caps()
+
+	d := map[string]any{
+		"device_id":     redact(r.sink.ID()),
+		"device_size":   fmt.Sprintf("%dx%d", caps.Width, caps.Height),
+		"device_color":  string(caps.Color),
+		"fps":           r.opt.FPS,
+		"uptime":        time.Since(st.StartedAt).Round(time.Second).String(),
+		"ticks":         st.Ticks,
+		"pushes":        st.Pushes,
+		"deduped":       st.Deduped,
+		"verifies":      st.Verifies,
+		"push_errors":   st.PushErrs,
+		"verify_errors": st.VerifyErrs,
+		"last_kind":     string(st.LastKind),
+		"last_lit":      st.LastLit,
+	}
+	if !st.LastPushAt.IsZero() {
+		d["last_push_ago"] = time.Since(st.LastPushAt).Round(time.Millisecond).String()
+	}
+	if st.LastErr != "" {
+		d["last_error"] = st.LastErr
+	}
+	if w := warn(st); w != "" {
+		d["warning"] = w
+	}
+	return d
+}
+
+// warn 把几种「看着正常其实不正常」的组合翻译成一句人话。
+//
+// 这几条判断是整个诊断端点存在的理由：它们覆盖的恰恰是不会报错、
+// 日志里也看不出来的那类故障，靠人盯计数器是盯不出来的。
+func warn(st Stats) string {
+	switch {
+	case st.Ticks > 0 && st.Pushes == 0:
+		return "循环在跑但一帧都没推出去，检查设备是否被厂商软件独占"
+	case st.LastKind != core.KindIdle && st.LastLit == 0:
+		return fmt.Sprintf("当前状态是 %s 却推的是全黑帧，规则配置可能漏了这个状态", st.LastKind)
+	case st.Verifies > 0 && st.VerifyErrs == st.Verifies:
+		return "每次跟设备核对都失败，设备可能已经拔掉"
+	case st.PushErrs > 0 && st.PushErrs == st.Pushes+st.PushErrs:
+		return "每一帧都推失败，设备可能已经拔掉"
+	}
+	return ""
+}
+
+// lit 数一帧里点亮了多少格。
+func lit(pix []core.RGB) int {
+	n := 0
+	for _, c := range pix {
+		if c.R != 0 || c.G != 0 || c.B != 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// redact 把设备 ID 里的序列号段遮掉，只留末 4 位。
+//
+// 诊断输出是会被用户整段贴进 issue 的，而序列号属于可识别信息。
+// 留末 4 位是为了插两把同型号时还能分得清是哪一把。
+// 约定设备 ID 的最后一个 "-" 之后是序列号（见各 driver 的 ID 方法）。
+func redact(id string) string {
+	i := strings.LastIndexByte(id, '-')
+	if i < 0 {
+		return id
+	}
+	serial := id[i+1:]
+	if len(serial) <= 4 {
+		return id
+	}
+	return id[:i+1] + strings.Repeat("*", len(serial)-4) + serial[len(serial)-4:]
+}
