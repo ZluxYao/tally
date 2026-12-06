@@ -296,12 +296,61 @@ function Brightness({ onNotice }: { onNotice: (msg: string) => void }) {
   )
 }
 
+// AGENT_HOOKS 是各家 agent 的 hook 事件 → tally 状态。Claude Code 和 Codex 的
+// hooks 配置格式相同，只是文件位置和「等你确认」的事件名不同。
+//
+// PreToolUse 也报 busy 看着多余，但不能删：用户批准权限之后没有专门的事件，
+// 不靠下一次工具调用把这一路改回 busy，屏幕会一直停在「等你」上直到这一轮结束。
+const AGENT_HOOKS = [
+  {
+    id: 'claude-code',
+    name: 'Claude Code',
+    file: '~/.claude/settings.json',
+    note: '合并进文件里已有的 "hooks"，重开会话生效。',
+    events: { UserPromptSubmit: 'busy', PreToolUse: 'busy', Notification: 'waiting', Stop: 'done', SessionEnd: 'end' },
+    // Notification 不加 matcher 的话，一轮结束后闲置 60 秒的「等你输入」提醒也会触发，
+    // 把刚画好的对号改成「等你」。只认权限确认这一种。
+    matchers: { Notification: 'permission_prompt' } as Record<string, string>,
+  },
+  {
+    id: 'codex',
+    name: 'Codex',
+    file: '~/.codex/hooks.json',
+    note: '保存后在交互式 codex 里输入 /hooks 批准一次（内容一变就要重新批准）。',
+    events: { UserPromptSubmit: 'busy', PreToolUse: 'busy', PermissionRequest: 'waiting', Stop: 'done', SessionEnd: 'end' },
+    matchers: {} as Record<string, string>,
+  },
+] as const
+
+// hookCommand 拼一条 hook 命令。Windows 的 curl 必须写 curl.exe（PowerShell 里 curl 是
+// Invoke-WebRequest 的别名），丢弃输出用 NUL；macOS / Linux 是 curl 和 /dev/null。
+// 输出必须丢掉：Claude Code 会把 UserPromptSubmit hook 的 stdout 塞进模型上下文。
+function hookCommand(source: string, action: string) {
+  const win = navigator.userAgent.includes('Windows')
+  return `${win ? 'curl.exe' : 'curl'} -s -m 2 -o ${win ? 'NUL' : '/dev/null'} -X POST -H "Authorization: Bearer ${token}" --data-binary @- ${location.origin}/v1/hook/${source}/${action}`
+}
+
+function hookConfig(agent: (typeof AGENT_HOOKS)[number]) {
+  const hooks = Object.fromEntries(
+    Object.entries(agent.events).map(([ev, action]) => [
+      ev,
+      [
+        {
+          ...(agent.matchers[ev] ? { matcher: agent.matchers[ev] } : {}),
+          hooks: [{ type: 'command', command: hookCommand(agent.id, action), timeout: 5 }],
+        },
+      ],
+    ]),
+  )
+  return JSON.stringify({ hooks }, null, 2)
+}
+
 function Sources({ diag }: { diag: Diag | null }) {
   const names = Object.keys(diag?.sources ?? {}).sort()
-  const [copied, setCopied] = useState(false)
-  const sink = navigator.userAgent.includes('Windows') ? 'NUL' : '/dev/null'
-  const curl = navigator.userAgent.includes('Windows') ? 'curl.exe' : 'curl'
-  const cmd = `${curl} -s -m 2 -o ${sink} -X POST -H "Authorization: Bearer ${token}" --data-binary @- ${location.origin}/v1/hook/claude-code/busy`
+  const [copied, setCopied] = useState('')
+  const [agentIdx, setAgentIdx] = useState(0)
+  const agent = AGENT_HOOKS[agentIdx]
+  const cmd = hookConfig(agent)
 
   return (
     <div className="mt-4 rounded-2xl bg-plate p-4">
@@ -325,17 +374,31 @@ function Sources({ diag }: { diag: Diag | null }) {
       )}
       <details className="mt-4 text-sm">
         <summary className="cursor-pointer text-dim">接入一个 agent</summary>
+        <div className="mt-3 flex gap-2">
+          {AGENT_HOOKS.map((a, i) => (
+            <button
+              key={a.id}
+              className={`rounded-lg border border-line px-3 py-1.5 ${i === agentIdx ? 'bg-white font-medium' : 'hover:bg-white'}`}
+              onClick={() => setAgentIdx(i)}
+            >
+              {a.name}
+            </button>
+          ))}
+        </div>
         <p className="mt-3 text-dim">
-          把这条命令配成 hook。地址最后一段是状态：busy、waiting、done、failed、end；倒数第二段是来源名，可以随便起。
-          命令里带着访问凭证，别贴到公开的地方。
+          写进 <code className="font-mono">{agent.file}</code>。{agent.note}
+          配置里带着访问凭证，别贴到公开的地方。
         </p>
-        <pre className="mt-2 overflow-x-auto rounded-lg bg-glass p-3 font-mono text-xs text-white/85">{cmd}</pre>
+        <pre className="mt-2 max-h-72 overflow-auto rounded-lg bg-glass p-3 font-mono text-xs text-white/85">{cmd}</pre>
         <button
           className="mt-2 rounded-lg border border-line px-3 py-1.5 hover:bg-white"
-          onClick={() => navigator.clipboard.writeText(cmd).then(() => setCopied(true))}
+          onClick={() => navigator.clipboard.writeText(cmd).then(() => setCopied(agent.id))}
         >
-          {copied ? '已复制' : '复制命令'}
+          {copied === agent.id ? '已复制' : '复制配置'}
         </button>
+        <p className="mt-3 text-dim">
+          其它软件：地址最后一段是状态（busy、waiting、done、failed、end），倒数第二段是来源名，可以随便起。
+        </p>
       </details>
     </div>
   )
