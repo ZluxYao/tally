@@ -47,7 +47,7 @@ func TestValidate(t *testing.T) {
 		wantErr string
 	}{
 		{"开箱绑定能过", Default(), ""},
-		{"触发键不在 F13–F24 被拒", []Binding{{Key: "F1", Action: ActionTap}}, "F13 到 F24"},
+		{"触发键不是 F 键被拒", []Binding{{Key: "A", Action: ActionTap}}, "F1 到 F24"},
 		{"同一个触发键绑两次被拒", []Binding{{Key: "F13", Action: ActionTap}, {Key: "F13", Action: ActionRun}}, "两次"},
 		{"不存在的动作被拒", []Binding{{Key: "F13", Action: "fly"}}, "不存在"},
 		{"快捷键设成自己被拒", []Binding{{Key: "F13", Action: ActionTap, Keys: "f13"}}, "它自己"},

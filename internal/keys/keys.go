@@ -1,9 +1,10 @@
 // Package keys 让键盘上的实体按键触发动作：按住某个键时替用户按住一个快捷键（按住说话），
 // 或者按一下发一个快捷键、跑一条命令。
 //
-// 键怎么到达这里：在厂商软件里把实体键改成 F13–F24。这几个键普通键盘上没有，
-// 不会和任何软件的快捷键撞车；tally 在系统层面监听它们，就不用逆向每家键盘的改键协议，
-// 换一把键盘也照样能用。
+// 键怎么到达这里：在厂商软件里把实体键改成某个 F 键（F13–F24 最好，普通键盘上没有；
+// 厂商软件不给的话就用 F1–F12）。tally 在系统层面监听它们，就不用逆向每家键盘的改键协议，
+// 换一把键盘也照样能用。代价是：选了 F11，键盘上原本那个 F11 也会被 tally 接管——
+// 系统层面两者是同一个键，分不出来。
 //
 // 这个包和状态显示那条链路（source → … → sink）没有关系，方向是反的：输入 → 动作。
 // 它也不 import 任何内部包。
@@ -37,8 +38,16 @@ const (
 // Actions 是可选的动作，顺序就是界面上的排列顺序。
 var Actions = []Action{ActionHold, ActionTap, ActionRun, ActionNone}
 
-// Triggers 是可以当触发键的键。
-var Triggers = []string{"F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24"}
+// Triggers 是可以当触发键的键：F1–F24。
+//
+// 只开放 F 键：它们不参与打字，被拦下顶多少一个功能键；字母、修饰键被拦下会直接影响输入。
+var Triggers = func() []string {
+	out := make([]string, 0, 24)
+	for i := 1; i <= 24; i++ {
+		out = append(out, fmt.Sprintf("F%d", i))
+	}
+	return out
+}()
 
 // Modifiers 是快捷键里能用的修饰键，顺序就是写出来的顺序。
 var Modifiers = []string{"Ctrl", "Shift", "Alt", "Win"}
@@ -170,8 +179,9 @@ func (b Binding) active() bool {
 }
 
 // Default 返回开箱的绑定：两个触发键都还没填快捷键，等用户在界面上配。
+// 取 F11/F12 是因为 ATK HUB 的改键里没有 F13/F14，这是它能给的最不碍事的一对。
 func Default() []Binding {
-	return []Binding{{Key: "F13", Action: ActionHold}, {Key: "F14", Action: ActionTap}}
+	return []Binding{{Key: "F11", Action: ActionHold}, {Key: "F12", Action: ActionTap}}
 }
 
 // Validate 校验一组绑定，返回整理过的副本（快捷键统一成标准写法）。
@@ -180,7 +190,7 @@ func Validate(in []Binding) ([]Binding, error) {
 	seen := map[string]bool{}
 	for _, b := range in {
 		if !slices.Contains(Triggers, b.Key) {
-			return nil, fmt.Errorf("触发键 %q 不能用，只能用 F13 到 F24", b.Key)
+			return nil, fmt.Errorf("触发键 %q 不能用，只能用 F1 到 F24", b.Key)
 		}
 		if seen[b.Key] {
 			return nil, fmt.Errorf("触发键 %s 绑了两次", b.Key)
@@ -194,8 +204,8 @@ func Validate(in []Binding) ([]Binding, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", b.Key, err)
 			}
-			if slices.Contains(Triggers, c.Key) && c.Key == b.Key {
-				// 自己触发自己：按下 F13 → 发 F13 → 又被当成按下 F13
+			if c.Key == b.Key {
+				// 自己触发自己：按下 F11 → 发 F11 → 又被当成按下 F11
 				return nil, fmt.Errorf("%s 不能把快捷键设成它自己", b.Key)
 			}
 			b.Keys = c.String()

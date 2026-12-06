@@ -8,10 +8,8 @@ const ACTION_TEXT: Record<string, string> = {
   none: '不用',
 }
 
-const KEY_HINT: Record<string, string> = {
-  F13: '上面的独立键',
-  F14: '下面的独立键',
-}
+/** 按行的位置说是哪个实体键：触发键是用户自己选的，不能按键名对应 */
+const ROW_HINT = ['上面的独立键', '下面的独立键']
 
 /** 浏览器的 KeyboardEvent.key 到后端快捷键名的映射；没列的单字符直接转大写。 */
 const KEY_NAME: Record<string, string> = {
@@ -130,13 +128,14 @@ export function Keys() {
     <section>
       <h2 className="text-lg font-semibold">实体按键</h2>
       <p className="mt-2 text-sm text-dim">
-        先在 ATK HUB 的改键里把上面的独立键改成 F13、下面的改成 F14。这两个键普通键盘上没有，不会和别的快捷键撞车。
+        先在 ATK HUB 的改键里把独立键改成某个 F 键，再在这里选同一个键。选了 F11，键盘上原本的 F11
+        也会交给 tally 处理（没配动作时照常放行）。
       </p>
       {live && !live.supported && <p className="mt-2 text-sm text-amber-700">{live.reason}</p>}
       {live?.last_error && <p className="mt-2 text-sm text-amber-700">上次出错：{live.last_error}</p>}
       {notice && <p className="mt-2 text-sm text-red-700">{notice}</p>}
       <ul className="mt-4 divide-y divide-line rounded-2xl bg-plate">
-        {doc?.bindings.map((b) => {
+        {doc?.bindings.map((b, i) => {
           const st = live?.keys[b.key]
           return (
             <li key={b.key} className="grid gap-3 p-4">
@@ -146,8 +145,19 @@ export function Keys() {
                     className={`size-2.5 rounded-full ${st?.pressed ? 'bg-emerald-500' : 'bg-line'}`}
                     aria-label={st?.pressed ? '正按着' : '没按'}
                   />
-                  <span className="font-semibold">{b.key}</span>
-                  <span className="text-sm text-dim">{KEY_HINT[b.key]}</span>
+                  <span className="text-sm text-dim">{ROW_HINT[i] ?? '触发键'}</span>
+                  <select
+                    className="rounded-lg border border-line bg-transparent px-2 py-1.5 font-semibold"
+                    value={b.key}
+                    aria-label={`${ROW_HINT[i] ?? '触发键'}改成了哪个键`}
+                    onChange={(e) => save(b.key, { key: e.target.value })}
+                  >
+                    {doc.triggers.map((t) => (
+                      <option key={t} value={t} disabled={t !== b.key && doc.bindings.some((x) => x.key === t)}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <select
                   className="rounded-lg border border-line bg-transparent px-2 py-1.5"

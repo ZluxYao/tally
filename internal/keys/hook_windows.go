@@ -33,7 +33,7 @@ const (
 	wmKeyDown    = 0x0100
 	wmSysKeyDown = 0x0104
 	wmQuit       = 0x0012
-	vkF13        = 0x7C
+	vkF1         = 0x70
 	vkF24        = 0x87
 
 	inputKeyboard    = 1
@@ -46,7 +46,7 @@ const (
 
 // injectedMark 写进我们注入的每个按键的 dwExtraInfo，钩子看到它就放过。
 //
-// 不用 LLKHF_INJECTED 标志来判断：别的改键工具（AutoHotkey 之类）注入的 F13 也带这个标志，
+// 不用 LLKHF_INJECTED 标志来判断：别的改键工具（AutoHotkey 之类）注入的 F 键也带这个标志，
 // 按标志一刀切会让这些用户的触发键全部失灵。只认自己的记号，才不会误伤。
 const injectedMark = 0x74616C6C // "tall"
 
@@ -86,8 +86,8 @@ func hookProc(nCode int32, wParam, lParam uintptr) uintptr {
 		// lParam 指向系统给的结构，在回调返回前一直有效。
 		kb := *(**kbdllhook)(unsafe.Pointer(&lParam))
 		t := target.Load()
-		if t != nil && kb.vkCode >= vkF13 && kb.vkCode <= vkF24 && kb.extraInfo != injectedMark {
-			name := fmt.Sprintf("F%d", 13+kb.vkCode-vkF13)
+		if t != nil && kb.vkCode >= vkF1 && kb.vkCode <= vkF24 && kb.extraInfo != injectedMark {
+			name := fmt.Sprintf("F%d", 1+kb.vkCode-vkF1)
 			select {
 			case t.events <- event{key: name, down: wParam == wmKeyDown || wParam == wmSysKeyDown, at: time.Now()}:
 			default:
