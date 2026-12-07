@@ -48,9 +48,9 @@ func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
 	action := r.PathValue("action")
 
 	kind, ok := hookActions[action]
-	if !ok {
+	if !ok && action != hookAutoAction {
 		writeError(w, http.StatusBadRequest,
-			fmt.Sprintf("不认识的 hook 动作 %q，可用：busy、waiting、done、failed、end。", action))
+			fmt.Sprintf("不认识的 hook 动作 %q，可用：auto、busy、waiting、done、failed、end。", action))
 		return
 	}
 
@@ -59,6 +59,20 @@ func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusRequestEntityTooLarge, "hook 请求体太大或读取失败。")
 		return
+	}
+
+	if action == hookAutoAction {
+		var publish bool
+		kind, publish, err = autoHookKind(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !publish {
+			// 有意忽略的事件同样回 204 无响应体，理由见本函数注释。
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 	}
 
 	ev := core.Event{
