@@ -24,8 +24,16 @@ export function Events({ doc, notice, onSave }: Props) {
     );
   }
 
-  const save = (events: LookEvent[]) =>
-    onSave({ matrix: doc.matrix, keys: doc.keys, scenes: doc.scenes, events });
+  const all = (patch: Partial<LooksBody>) =>
+    onSave({
+      matrix: doc.matrix,
+      keys: doc.keys,
+      scenes: doc.scenes,
+      events: doc.events,
+      idle: doc.idle ?? "",
+      ...patch,
+    });
+  const save = (events: LookEvent[]) => all({ events });
   const set = (i: number, e: LookEvent) =>
     save(doc.events.map((x, j) => (j === i ? e : x)));
   const move = (i: number, d: number) => {
@@ -38,7 +46,7 @@ export function Events({ doc, notice, onSave }: Props) {
     <div>
       <h2 className="text-lg font-semibold">什么时候亮哪个场景</h2>
       <p className="mt-1 text-sm text-dim">
-        从上往下，第一条对得上的生效；来源指这个状态全部来自这些来源，一个都不选就是任意来源。都对不上时什么都不显示。
+        从上往下，第一条对得上的生效；来源指这个状态全部来自这些来源，一个都不选就是任意来源。都对不上时显示最下面的默认场景。
       </p>
       {notice && (
         <p role="alert" className="mt-2 text-sm text-red-700">
@@ -149,6 +157,26 @@ export function Events({ doc, notice, onSave }: Props) {
       >
         加一条
       </button>
+
+      <section className="mt-8 rounded-2xl bg-plate p-4">
+        <h3 className="font-semibold">默认场景</h3>
+        <p className="mt-1 text-sm text-dim">
+          什么都没触发时（比如空闲）键盘显示什么。选「不显示」时点阵屏是黑的，按键背光交还给键盘自己的灯效。
+        </p>
+        <select
+          className={`${SELECT} mt-3 text-sm`}
+          aria-label="默认场景"
+          value={doc.idle ?? ""}
+          onChange={(v) => all({ idle: v.target.value })}
+        >
+          <option value="">不显示</option>
+          {doc.scenes.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+      </section>
     </div>
   );
 }

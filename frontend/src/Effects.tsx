@@ -9,7 +9,8 @@ import {
   type Scene,
 } from "./api";
 import { Library, NameInput, copyName, newId } from "./Library";
-import { PatternEditor } from "./PatternEditor";
+import { FrameCode } from "./FrameCode";
+import { FrameEditor, blankFrame } from "./FrameEditor";
 import { DemoButton, KbPreview, MatrixPreview } from "./Preview";
 import { BTN, EFFECT_TEXT, SELECT } from "./text";
 
@@ -27,15 +28,48 @@ const body = (d: LooksDoc): LooksBody => ({
   keys: d.keys,
   scenes: d.scenes,
   events: d.events,
+  idle: d.idle ?? "",
 });
 
-/** 拖颜色、周期滑块时每一帧都会触发 change：先改本地，停手 250ms 后再保存 */
+/** 列表里名字前面的色块。不放动画预览：一屏十几个各自轮播太吃性能，预览只在右边放一份。 */
+function Swatch({ effect, color }: { effect?: string; color?: string }) {
+  const bg =
+    !effect || effect === "off"
+      ? "transparent"
+      : effect === "rainbow"
+        ? "linear-gradient(90deg,#f44,#fc3,#3c6,#39f,#a5f)"
+        : effect === "follow"
+          ? "repeating-linear-gradient(45deg,#9aa1ad 0 3px,#fff 3px 6px)"
+          : (color ?? "transparent");
+  return (
+    <span
+      aria-hidden
+      className="size-4 shrink-0 rounded-full border border-line"
+      style={{ background: bg }}
+    />
+  );
+}
+
+/**
+ * 拖颜色、滑块、在画板上连着画时每一下都会触发 change：先改本地，停手 250ms 后再保存。
+ * 编辑区关掉（换了一项、切了页）时还没存的那一份要立刻存掉，不然最后几笔就丢了。
+ */
 function useDebounced<T>(save: (v: T) => void) {
   const timer = useRef(0);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  const pending = useRef<{ v: T } | null>(null);
+  const latest = useRef(save);
+  latest.current = save;
+  const flush = () => {
+    clearTimeout(timer.current);
+    const p = pending.current;
+    pending.current = null;
+    if (p) latest.current(p.v);
+  };
+  useEffect(() => flush, []);
   return (v: T) => {
     clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => save(v), 250);
+    pending.current = { v };
+    timer.current = window.setTimeout(flush, 250);
   };
 }
 
@@ -84,10 +118,12 @@ export function Effects({ doc, notice, onSave, onError }: Props) {
   const selected = (list: { id: string }[]) =>
     list.some((i) => i.id === sel[cur]) ? sel[cur] : (list[0]?.id ?? "");
 
-  const eventUsers = (sceneId: string) =>
-    doc.events.flatMap((e, i) =>
+  const eventUsers = (sceneId: string) => [
+    ...doc.events.flatMap((e, i) =>
       e.scene === sceneId ? [`事件第 ${i + 1} 条`] : [],
-    );
+    ),
+    ...(doc.idle === sceneId ? ["默认场景"] : []),
+  ];
   const sceneUsers = (key: "matrix" | "keys", id: string) =>
     doc.scenes.filter((s) => s[key] === id).map((s) => `场景「${s.name}」`);
 
@@ -132,17 +168,22 @@ export function Effects({ doc, notice, onSave, onError }: Props) {
                   items={doc.matrix}
                   selected={id}
                   onSelect={pick}
-                  thumb={(m) => <MatrixPreview effect={m} />}
-                  sub={(m) => EFFECT_TEXT[m.effect] ?? m.effect}
+                  thumb={(m) => <Swatch effect={m.effect} color={m.color} />}
+                  sub={(m) =>
+                    m.effect === "frames"
+                      ? `${m.frames?.length ?? 0} 帧`
+                      : (EFFECT_TEXT[m.effect] ?? m.effect)
+                  }
                   usedBy={(m) => sceneUsers("matrix", m.id)}
                   onNew={() => {
                     const m: MatrixLook = {
                       id: newId("m", doc.matrix),
                       name: "新的点阵效果",
-                      effect: doc.matrix_effects[0] ?? "spinner",
+                      effect: "frames",
                       color: "#008cff",
+                      frames: [blankFrame(doc.grid)],
+                      frame_ms: 100,
                     };
-                    if (m.effect === "anim") m.anim = doc.anims[0]?.id;
                     save({ matrix: [...doc.matrix, m] });
                     pick(m.id);
                   }}
@@ -187,15 +228,7 @@ export function Effects({ doc, notice, onSave, onError }: Props) {
                   items={doc.keys}
                   selected={id}
                   onSelect={pick}
-                  thumb={(k) => (
-                    <KbPreview
-                      profile={profile}
-                      matrix={
-                        k.effect === "follow" ? (doc.matrix[0] ?? null) : null
-                      }
-                      keys={k}
-                    />
-                  )}
+                  thumb={(k) => <Swatch effect={k.effect} color={k.color} />}
                   sub={(k) => EFFECT_TEXT[k.effect] ?? k.effect}
                   usedBy={(k) => sceneUsers("keys", k.id)}
                   onNew={() => {
@@ -256,7 +289,25 @@ export function Effects({ doc, notice, onSave, onError }: Props) {
                   items={doc.scenes}
                   selected={id}
                   onSelect={pick}
-                  thumb={(s) => <KbPreview profile={profile} {...look(s)} />}
+                  thumb={(s) => {
+                    const l = look(s);
+                    return (
+                      <span className="flex shrink-0 gap-1">
+                        {hasMatrix && (
+                          <Swatch
+                            effect={l.matrix?.effect}
+                            color={l.matrix?.color}
+                          />
+                        )}
+                        {hasKeys && (
+                          <Swatch
+                            effect={l.keys?.effect}
+                            color={l.keys?.color}
+                          />
+                        )}
+                      </span>
+                    );
+                  }}
                   sub={(s) =>
                     [
                       hasMatrix &&
@@ -367,6 +418,16 @@ export function Effects({ doc, notice, onSave, onError }: Props) {
                           target={{ scene: item.id }}
                           onError={onError}
                         />
+                        <label className="flex items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={doc.idle === item.id}
+                            onChange={(e) =>
+                              save({ idle: e.target.checked ? item.id : "" })
+                            }
+                          />
+                          设为默认场景（什么都没触发时显示）
+                        </label>
                         <span className="text-xs text-dim">
                           预览 · 和键盘上画的是同一份
                         </span>
@@ -433,129 +494,124 @@ function MatrixEditor(p: {
   onChange: (m: MatrixLook) => void;
   onError: (msg: string) => void;
 }) {
-  const { item, doc } = p;
-  const anims = doc.anims ?? [];
-  const [drawing, setDrawing] = useState(false);
-  const drawable =
-    item.effect === "check" ||
-    item.effect === "cross" ||
-    item.effect === "pattern";
-  const preset = doc.presets[item.effect];
-
-  // 换效果时图案不跟着走：对号的图案带到叉号上，叉号就画成了对号。
-  // 切到「自己画」时拿对号当起点，空画板不知道从哪下手。
-  const pickEffect = (effect: string) => {
-    const next: MatrixLook = {
-      id: item.id,
-      name: item.name,
-      effect,
-      color: item.color,
-      period_ms: item.period_ms,
-    };
-    if (effect === "pattern")
-      next.cells = item.cells?.length ? item.cells : doc.presets.check;
-    // 动画库必须指明是哪一个，后端不收空的；先给第一个，用户再换
-    if (effect === "anim") next.anim = item.anim ?? anims[0]?.id;
-    p.onChange(next);
-  };
-
-  const [color, setColor] = useState(item.color);
-  useEffect(() => setColor(item.color), [item.color]);
-  const [period, setPeriod] = useState(item.period_ms ?? 0);
-  useEffect(() => setPeriod(item.period_ms ?? 0), [item.period_ms]);
+  const { doc } = p;
+  // 编辑中的这一份以本地为准：在画板上连着画时，等后端存完再回来的那份总是慢一拍，
+  // 拿它盖本地会把刚画的几格吃掉。换一项时组件按 id 重建，不用从 props 同步。
+  const [draft, setDraft] = useState(p.item);
+  const live = useRef(draft);
   const later = useDebounced(p.onChange);
-  const local: MatrixLook = { ...item, color, period_ms: period || undefined };
+  const change = (patch: Partial<MatrixLook>) => {
+    const next = { ...live.current, ...patch };
+    live.current = next;
+    setDraft(next);
+    later(next);
+  };
+  const preset = doc.matrix_presets?.[draft.id];
+  const templates = doc.matrix_templates ?? [];
+  // 套模板、恢复预设只换动画本身，名字留着；模板连颜色也留着
+  const shape = (e: MatrixLook | LooksDoc["matrix_templates"][0]["effect"]) => ({
+    effect: e.effect,
+    frames: e.frames,
+    frame_ms: e.frame_ms,
+    once: e.once,
+    period_ms: e.period_ms,
+  });
+  const isFrames = draft.effect === "frames";
 
   return (
     <section
       className="rounded-2xl bg-plate p-5"
-      aria-label={`点阵效果「${item.name}」的设置`}
+      aria-label={`点阵效果「${draft.name}」的设置`}
     >
       <div className="flex flex-wrap items-start gap-6">
         <div className="grid w-full max-w-64 justify-items-center gap-2">
-          <MatrixPreview effect={local} big />
+          <MatrixPreview effect={draft} big />
           <span className="text-xs text-dim">预览 · 和键盘上画的是同一份</span>
         </div>
         <div className="grid min-w-56 flex-1 content-start gap-4">
-          <NameInput
-            value={item.name}
-            onCommit={(name) => p.onChange({ ...item, name })}
-          />
+          <NameInput value={draft.name} onCommit={(name) => change({ name })} />
+          <label className="flex items-center gap-3 text-sm">
+            <span className="w-12 text-dim">颜色</span>
+            <input
+              type="color"
+              className="size-9 cursor-pointer rounded-lg border border-line bg-white p-0.5"
+              value={draft.color}
+              onChange={(e) => change({ color: e.target.value })}
+            />
+            <span className="font-mono text-xs text-dim">{draft.color}</span>
+          </label>
           <label className="grid gap-1 text-sm">
-            <span className="text-dim">效果</span>
+            <span className="text-dim">换成一个现成的动画</span>
             <select
               className={SELECT}
-              value={item.effect}
-              onChange={(e) => pickEffect(e.target.value)}
+              value=""
+              onChange={(e) => {
+                const t = templates.find((x) => x.name === e.target.value);
+                if (t) change(shape(t.effect));
+              }}
             >
-              {doc.matrix_effects.map((e) => (
-                <option key={e} value={e}>
-                  {EFFECT_TEXT[e] ?? e}
+              <option value="">挑一个当起点，之后随便改…</option>
+              {templates.map((t) => (
+                <option key={t.name} value={t.name}>
+                  {t.name}
                 </option>
               ))}
             </select>
           </label>
-          {item.effect === "anim" && (
-            <label className="grid gap-1 text-sm">
-              <span className="text-dim">用哪个动画</span>
-              <select
-                className={SELECT}
-                value={item.anim ?? ""}
-                onChange={(e) => p.onChange({ ...item, anim: e.target.value })}
-              >
-                {anims.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          <ColorPeriod
-            color={color}
-            period={period}
-            showColor
-            showPeriod={item.effect !== "off" && item.effect !== "solid"}
-            onColor={(c) => {
-              setColor(c);
-              later({ ...item, color: c });
-            }}
-            onPeriod={(v) => {
-              setPeriod(v);
-              later({ ...item, color, period_ms: v || undefined });
-            }}
-          />
           <div className="flex flex-wrap gap-2">
-            {drawable && (
+            <DemoButton target={{ matrix: draft.id }} onError={p.onError} />
+            {preset && (
               <button
                 className={BTN}
-                aria-expanded={drawing}
-                onClick={() => setDrawing(!drawing)}
+                onClick={() => change({ ...shape(preset), color: preset.color })}
               >
-                {drawing ? "收起画板" : "改图案"}
+                恢复预设
               </button>
             )}
-            <DemoButton target={{ matrix: item.id }} onError={p.onError} />
           </div>
         </div>
       </div>
-      {drawable && drawing && (
-        <div className="mt-6 border-t border-line pt-5">
-          <PatternEditor
+      <div className="mt-6 border-t border-line pt-5">
+        {isFrames ? (
+          <FrameEditor
             grid={doc.grid}
-            color={color}
-            cells={item.cells?.length ? item.cells : (preset ?? [])}
-            preset={preset}
-            onChange={(cells) => p.onChange({ ...item, cells })}
+            color={draft.color}
+            frames={draft.frames?.length ? draft.frames : [blankFrame(doc.grid)]}
+            frameMs={draft.frame_ms || 100}
+            once={!!draft.once}
+            onChange={change}
           />
-        </div>
-      )}
+        ) : (
+          <p className="text-sm text-dim">
+            进度条画多长取决于任务当时的进度，所以它没有帧可以画，只能改颜色。
+            想自己画的话，从上面挑一个现成的动画换掉它。
+          </p>
+        )}
+      </div>
+      <FrameCode item={draft} onApply={change} />
     </section>
   );
 }
 
+// 切到「自己选键」时先点亮这几个键当起点，空着的话后端不收，用户也不知道从哪下手
+const PICK_START = ["w", "a", "s", "d"];
+
 // 这几种背光效果自己决定颜色（彩虹、跟随点阵）或者干脆不亮，颜色选了也没用
 const NO_COLOR = new Set(["rainbow", "follow", "off"]);
+
+// 按位置算的效果可以反过来走；其中这几个还能调宽度
+const REVERSE_TEXT: Record<string, string> = {
+  sweep: "从右往左",
+  fill: "从右边铺过来",
+  burst: "从两边往中间收",
+  wave: "反方向",
+  rainbow: "反方向",
+};
+const WIDTH_TEXT: Record<string, string> = {
+  sweep: "光头多宽",
+  wave: "一个波多宽",
+  rainbow: "一轮颜色多宽",
+};
 
 function KeysEditor(p: {
   item: KeysLook;
@@ -569,11 +625,60 @@ function KeysEditor(p: {
   useEffect(() => setColor(item.color), [item.color]);
   const [period, setPeriod] = useState(item.period_ms ?? 0);
   useEffect(() => setPeriod(item.period_ms ?? 0), [item.period_ms]);
+  const [width, setWidth] = useState(item.width ?? 0);
+  useEffect(() => setWidth(item.width ?? 0), [item.width]);
+  const [stepMs, setStepMs] = useState(item.frame_ms || 300);
+  useEffect(() => setStepMs(item.frame_ms || 300), [item.frame_ms]);
+  const [at, setAt] = useState(0);
   const later = useDebounced(p.onChange);
-  const local: KeysLook = { ...item, color, period_ms: period || undefined };
+  const local: KeysLook = {
+    ...item,
+    color,
+    period_ms: period || undefined,
+    width: width || undefined,
+    frame_ms: item.effect === "pick" ? stepMs : undefined,
+  };
   // follow 跟的是所在场景的点阵效果；单独预览时没有场景，借库里第一个点阵效果看个样子
   const follow = item.effect === "follow";
   const borrowed = follow ? (doc.matrix[0] ?? null) : null;
+  const picking = item.effect === "pick";
+  const steps = item.steps?.length ? item.steps : [[]];
+  const cur = Math.min(at, steps.length - 1);
+  const lit = steps[cur];
+
+  const pickEffect = (effect: string) => {
+    // 换效果时只带走颜色和速度：选的键、方向、宽度都是上一个效果的东西
+    const next: KeysLook = {
+      id: item.id,
+      name: item.name,
+      effect,
+      color,
+      period_ms: item.period_ms,
+    };
+    if (effect === "pick") {
+      const ids = p.profile?.keys.map((k) => k.id) ?? [];
+      const start = PICK_START.filter((id) => ids.includes(id));
+      next.steps = [start.length ? start : ids.length ? ids.slice(0, 1) : PICK_START];
+      next.frame_ms = 300;
+      next.period_ms = undefined;
+    }
+    setAt(0);
+    p.onChange(next);
+  };
+  // 某一步可以一个键都不亮（用来做闪烁），但不能每一步都空：全空的话用「不显示」
+  const setSteps = (next: string[][], sel = cur) => {
+    if (next.every((s) => s.length === 0)) return;
+    setAt(Math.max(0, Math.min(sel, next.length - 1)));
+    p.onChange({ ...local, steps: next });
+  };
+  const toggle = (id: string) =>
+    setSteps(
+      steps.map((s, k) =>
+        k !== cur ? s : s.includes(id) ? s.filter((x) => x !== id) : [...s, id],
+      ),
+    );
+  const insert = (s: string[]) =>
+    setSteps([...steps.slice(0, cur + 1), s, ...steps.slice(cur + 1)], cur + 1);
 
   return (
     <section
@@ -583,7 +688,7 @@ function KeysEditor(p: {
       <div className="grid gap-4">
         <NameInput
           value={item.name}
-          onCommit={(name) => p.onChange({ ...item, name })}
+          onCommit={(name) => p.onChange({ ...local, name })}
         />
         <div className="flex flex-wrap items-end gap-x-6 gap-y-4">
           <label className="grid gap-1 text-sm">
@@ -591,7 +696,7 @@ function KeysEditor(p: {
             <select
               className={SELECT}
               value={item.effect}
-              onChange={(e) => p.onChange({ ...item, effect: e.target.value })}
+              onChange={(e) => pickEffect(e.target.value)}
             >
               {doc.keys_effects.map((e) => (
                 <option key={e} value={e}>
@@ -606,17 +711,54 @@ function KeysEditor(p: {
               period={period}
               showColor={!NO_COLOR.has(item.effect)}
               showPeriod={
-                item.effect !== "off" && item.effect !== "solid" && !follow
+                item.effect !== "off" &&
+                item.effect !== "solid" &&
+                !follow &&
+                !picking
               }
               onColor={(c) => {
                 setColor(c);
-                later({ ...item, color: c });
+                later({ ...local, color: c });
               }}
               onPeriod={(v) => {
                 setPeriod(v);
-                later({ ...item, color, period_ms: v || undefined });
+                later({ ...local, period_ms: v || undefined });
               }}
             />
+            {WIDTH_TEXT[item.effect] && (
+              <label className="grid gap-1 text-sm">
+                <span className="flex justify-between text-dim">
+                  <span>{WIDTH_TEXT[item.effect]}</span>
+                  <span className="tabular-nums">
+                    {width ? `整板的 ${Math.round(width * 100)}%` : "默认"}
+                  </span>
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={width}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setWidth(v);
+                    later({ ...local, width: v || undefined });
+                  }}
+                />
+              </label>
+            )}
+            {REVERSE_TEXT[item.effect] && (
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={!!item.reverse}
+                  onChange={(e) =>
+                    p.onChange({ ...local, reverse: e.target.checked || undefined })
+                  }
+                />
+                {REVERSE_TEXT[item.effect]}
+              </label>
+            )}
           </div>
         </div>
         {follow && (
@@ -627,7 +769,74 @@ function KeysEditor(p: {
               : "点阵效果库是空的，预览不出来。"}
           </p>
         )}
-        <KbPreview profile={p.profile} matrix={borrowed} keys={local} big />
+        {picking && (
+          <div className="grid gap-3 text-sm">
+            <p className="text-dim">
+              在下面的图上点键，点一下亮、再点一下灭。只有一步就是常亮；加几步就成了动画，一步一步轮着亮。
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              {steps.map((s, k) => (
+                <button
+                  key={k}
+                  type="button"
+                  aria-pressed={k === cur}
+                  onClick={() => setAt(k)}
+                  className={`rounded-lg border px-2 py-1 ${k === cur ? "border-ink bg-white font-semibold" : "border-line hover:bg-white"}`}
+                >
+                  第 {k + 1} 步 · {s.length} 键
+                </button>
+              ))}
+              <button
+                className={BTN}
+                disabled={steps.length >= 64}
+                onClick={() => insert([])}
+              >
+                加一步
+              </button>
+              <button
+                className={BTN}
+                disabled={steps.length >= 64}
+                onClick={() => insert(lit)}
+              >
+                复制这一步
+              </button>
+              <button
+                className={BTN}
+                disabled={steps.length < 2}
+                onClick={() => setSteps(steps.filter((_, k) => k !== cur))}
+              >
+                删掉这一步
+              </button>
+            </div>
+            {steps.length > 1 && (
+              <label className="grid max-w-md gap-1">
+                <span className="flex justify-between text-dim">
+                  <span>每步停多久</span>
+                  <span className="tabular-nums">{stepMs} 毫秒</span>
+                </span>
+                <input
+                  type="range"
+                  min={20}
+                  max={2000}
+                  step={10}
+                  value={stepMs}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    setStepMs(v);
+                    later({ ...local, frame_ms: v });
+                  }}
+                />
+              </label>
+            )}
+          </div>
+        )}
+        <KbPreview
+          profile={p.profile}
+          matrix={borrowed}
+          keys={local}
+          big
+          choose={picking ? { chosen: lit, onToggle: toggle } : undefined}
+        />
         <div className="flex flex-wrap items-center gap-3">
           <DemoButton target={{ keys: item.id }} onError={p.onError} />
           <span className="text-xs text-dim">预览 · 和键盘上画的是同一份</span>

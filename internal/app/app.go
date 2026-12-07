@@ -511,12 +511,14 @@ func placeKeys(sf device.Surface, p layout.Profile) device.Surface {
 		return sf
 	}
 	pos := make([]device.KeyPos, sf.Caps.Width)
+	names := make([]string, sf.Caps.Width)
 	for _, k := range p.Keys {
 		if k.LED != nil && *k.LED >= 0 && *k.LED < len(pos) {
 			pos[*k.LED] = device.KeyPos{X: k.X, Y: k.Y, W: max(k.W, 1e-3), H: max(k.H, 1e-3)}
+			names[*k.LED] = k.ID
 		}
 	}
-	sf.Keys = pos
+	sf.Keys, sf.Names = pos, names
 	return sf
 }
 

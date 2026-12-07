@@ -31,6 +31,15 @@ func Loop(in core.Intent) time.Duration {
 		return pick(in.Period, claudePeriod)
 	case core.IntentCheck, core.IntentCross, core.IntentPattern:
 		return pick(in.Period, drawPeriod) + drawHold
+	case core.IntentFrames:
+		if len(in.Frames) < 2 {
+			return 0
+		}
+		total := pick(in.FrameDur, core.DefaultFrameDur) * time.Duration(len(in.Frames))
+		if in.Once {
+			return total + drawHold
+		}
+		return total
 	case core.IntentAnim:
 		a, ok := core.FindAnim(in.Anim)
 		if !ok {
@@ -47,6 +56,9 @@ func Loop(in core.Intent) time.Duration {
 // Tick 返回逐帧动画每帧停留多久，不是逐帧动画时返回 0。给预览用：
 // 预览按固定帧率采样的话，采样间隔和帧长对不上，有的帧会被整个跳过去。
 func Tick(in core.Intent) time.Duration {
+	if in.Kind == core.IntentFrames && len(in.Frames) > 1 {
+		return pick(in.FrameDur, core.DefaultFrameDur)
+	}
 	if in.Kind != core.IntentAnim {
 		return 0
 	}
@@ -104,6 +116,9 @@ func Render(in core.Intent, caps device.Caps, elapsed time.Duration) device.Fram
 
 	case core.IntentAnim:
 		anim(f, in, elapsed)
+
+	case core.IntentFrames:
+		playFrames(f, in, elapsed)
 
 	case core.IntentCheck, core.IntentCross, core.IntentPattern:
 		frac := drawFrac(elapsed, pick(in.Period, drawPeriod))
@@ -181,6 +196,47 @@ func anim(f device.Frame, in core.Intent, elapsed time.Duration) {
 	}
 	// 帧是 6x6 的，别的尺寸取最近的那一格：亮度图没法像图案那样只挪几个点
 	g := a.Frames[i]
+	for y := 0; y < f.H; y++ {
+		for x := 0; x < f.W; x++ {
+			v := g[(y*core.PatternGrid/f.H)*core.PatternGrid+x*core.PatternGrid/f.W]
+			if v > 0 {
+				Set(f, x, y, Scale(in.Color, float64(v)/255))
+			}
+		}
+	}
+}
+
+// playFrames 播放 Intent 自己带着的逐帧动画：按时间挑一帧，把它的亮度乘到主色上。
+func playFrames(f device.Frame, in core.Intent, elapsed time.Duration) {
+	n := len(in.Frames)
+	if n == 0 {
+		return
+	}
+	d := pick(in.FrameDur, core.DefaultFrameDur)
+	var i int
+	switch {
+	case in.Once && in.Blink:
+		// 闪的时候直接给播完的样子，不然每次亮起来都在重播
+		i = n - 1
+	case in.Once:
+		i = min(int(elapsed/d), n-1)
+	default:
+		i = int(elapsed/d) % n
+	}
+	g := in.Frames[i]
+	if len(g) < core.PatternGrid*core.PatternGrid {
+		return
+	}
+	// 格子太少画不出形状（单颗灯）：整块按这一帧最亮的那格亮，呼吸照样是呼吸
+	if f.W*f.H < 4 {
+		var top uint8
+		for _, v := range g {
+			top = max(top, v)
+		}
+		Fill(f, Scale(in.Color, float64(top)/255))
+		return
+	}
+	// 帧是 6x6 的，别的尺寸取最近的那一格
 	for y := 0; y < f.H; y++ {
 		for x := 0; x < f.W; x++ {
 			v := g[(y*core.PatternGrid/f.H)*core.PatternGrid+x*core.PatternGrid/f.W]

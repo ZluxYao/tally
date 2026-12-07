@@ -11,6 +11,7 @@ export const STATE_TEXT: Record<string, string> = {
 };
 
 export const EFFECT_TEXT: Record<string, string> = {
+  frames: "逐帧动画",
   spinner: "转圈",
   claude: "Claude 星号",
   anim: "动画库",
@@ -28,6 +29,7 @@ export const EFFECT_TEXT: Record<string, string> = {
   wave: "明暗波",
   rainbow: "彩虹",
   follow: "跟随点阵",
+  pick: "自己选键",
 };
 
 export function ago(iso: string | null | undefined): string {

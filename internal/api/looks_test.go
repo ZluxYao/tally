@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -41,13 +42,22 @@ func TestLooksNeedToken(t *testing.T) {
 	}
 }
 
+// is 判断点阵上的效果是不是 want 烤成帧之后的样子。
+// 点阵库里现在只有逐帧动画，光看 Kind 分不出转圈和对号，要比帧。
+func is(got, want core.Intent) bool {
+	if want.Kind == core.IntentProgress || want.Kind == core.IntentOff {
+		return got.Kind == want.Kind
+	}
+	return got.Kind == core.IntentFrames && reflect.DeepEqual(got.Frames, core.Bake(want).Frames)
+}
+
 func TestLooksGetShape(t *testing.T) {
 	h, _, _, agg := looksServer(t)
 	// 正在上报的陌生来源也要能在事件里选到
 	agg.Put(core.Event{Source: "my-ci", Kind: core.KindBusy, At: time.Now(), TTL: time.Minute})
 
 	out := getLooks(t, h)
-	for _, k := range []string{"kinds", "matrix_effects", "keys_effects", "anims", "grid", "presets", "sources", "matrix", "keys", "scenes", "events"} {
+	for _, k := range []string{"kinds", "matrix_effects", "keys_effects", "grid", "matrix_templates", "matrix_presets", "sources", "matrix", "keys", "scenes", "events"} {
 		if _, ok := out[k]; !ok {
 			t.Errorf("响应里缺 %q", k)
 		}
@@ -91,8 +101,8 @@ func TestLooksPut(t *testing.T) {
 		t.Fatalf("得到 %d：%s", rec.Code, rec.Body.String())
 	}
 	a := core.Aggregate{Kind: core.KindBusy, Events: []core.Event{{Source: "codex", Kind: core.KindBusy}}}
-	if got := store.Get().Look(a).Matrix.Kind; got != core.IntentCheck {
-		t.Fatalf("新事件应该立刻生效，得到 %s", got)
+	if got := store.Get().Look(a).Matrix; !is(got, core.Intent{Kind: core.IntentCheck}) {
+		t.Fatalf("新事件应该立刻生效，得到 %s", got.Kind)
 	}
 
 	before, _ := json.Marshal(store.Get())
@@ -124,8 +134,8 @@ func TestDemoByID(t *testing.T) {
 	if rec := do(t, h, "POST", "/v1/demo", bearer, `{"scene":"s-failed"}`); rec.Code != 204 {
 		t.Fatalf("得到 %d", rec.Code)
 	}
-	if l, _ := store.Resolve(busy, time.Now()); l.Matrix.Kind != core.IntentCross || l.Keys.Kind != core.IntentBurst {
-		t.Fatalf("试场景时两个面都该有，得到 %+v", l)
+	if l, _ := store.Resolve(busy, time.Now()); !is(l.Matrix, core.Intent{Kind: core.IntentCross}) || l.Keys.Kind != core.IntentBurst {
+		t.Fatalf("试场景时两个面都该有，得到 %s %s", l.Matrix.Kind, l.Keys.Kind)
 	}
 	for _, bad := range []string{`{}`, `{"scene":"nope"}`, `{"scene":"s-done","keys":"k-done"}`, `{"kind":"done"}`} {
 		if rec := do(t, h, "POST", "/v1/demo", bearer, bad); rec.Code != 400 {
@@ -157,8 +167,8 @@ func TestPreviewKeyboard(t *testing.T) {
 	if f := out.Frames[0]; f["matrix"].W != 6 || f["keys"].Count != 2 || len(f["keys"].Pix) != 12 {
 		t.Fatalf("每帧的形状应该和 /v1/keyboard/frame 一样，得到 %+v", f)
 	}
-	if kb.previewed.Matrix.Kind != core.IntentSpinner || kb.previewed.Keys.Kind != core.IntentRainbow {
-		t.Fatalf("两个效果都该传到渲染那边，得到 %+v", kb.previewed)
+	if !is(kb.previewed.Matrix, core.Intent{Kind: core.IntentSpinner}) || kb.previewed.Keys.Kind != core.IntentRainbow {
+		t.Fatalf("两个效果都该传到渲染那边，得到 %s %s", kb.previewed.Matrix.Kind, kb.previewed.Keys.Kind)
 	}
 
 	// null 的那一面按不显示处理

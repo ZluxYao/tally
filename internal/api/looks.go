@@ -44,10 +44,6 @@ func (s *Server) writeLooks(w http.ResponseWriter) {
 		ID   string `json:"id"`
 		Name string `json:"name"`
 	}
-	anims := make([]named, 0, len(core.Anims))
-	for _, a := range core.Anims {
-		anims = append(anims, named{a.ID, a.Name})
-	}
 	set := s.rules.Get()
 
 	sources := make([]named, 0, len(knownSources))
@@ -83,17 +79,15 @@ func (s *Server) writeLooks(w http.ResponseWriter) {
 		return
 	}
 	delete(out, "version")
+	delete(out, "builtins")
 	out["kinds"] = rules.Kinds
 	out["matrix_effects"] = rules.MatrixEffects
 	out["keys_effects"] = rules.KeysEffects
-	out["anims"] = anims
 	out["sources"] = sources
-	// 画板要拿预设当起点、也要能「恢复预设」，预设只在 core 里定义一份
 	out["grid"] = core.PatternGrid
-	out["presets"] = map[string][][2]int{
-		string(core.IntentCheck): core.CheckCells,
-		string(core.IntentCross): core.CrossCells,
-	}
+	// 新建时的模板，和内置条目出厂时的样子（改坏了恢复用）。都只在 rules 里定义一份
+	out["matrix_templates"] = rules.MatrixTemplates()
+	out["matrix_presets"] = rules.MatrixPresets()
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -121,6 +115,8 @@ func (s *Server) handlePutLooks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// 内置预设补到第几批不归界面管，照现在的记着
+	set.Seeded = s.rules.Get().Seeded
 	if err := s.rules.Put(set); err != nil {
 		writeError(w, http.StatusInternalServerError, "灯效没保存成功，键盘上的显示没有变："+err.Error())
 		return

@@ -141,3 +141,72 @@ func TestLookLoop(t *testing.T) {
 		t.Fatalf("跟随点阵时周期由点阵给，得到 %v", d)
 	}
 }
+
+// 自己选键：只亮列到的键，这把键盘上没有的键略过。
+func TestRenderSurfacePick(t *testing.T) {
+	sf := device.Surface{Kind: device.SurfaceKeys,
+		Keys:  []device.KeyPos{{X: 0, W: 1, H: 1}, {X: 1, W: 1, H: 1}, {}},
+		Names: []string{"esc", "w", ""}}
+	red := core.RGB{R: 255}
+	look := core.Look{Keys: core.Intent{Kind: core.IntentPick, Color: red, FrameDur: 100 * time.Millisecond,
+		Steps: [][]string{{"w", "nope"}, {"esc"}}}}
+	f := RenderSurface(look, sf, 0)
+	if len(f.Pix) != 3 || f.Pix[0] != (core.RGB{}) || f.Pix[1] != red || f.Pix[2] != (core.RGB{}) {
+		t.Fatalf("应该只亮 w：%v", f.Pix)
+	}
+	// 走到第二步换成 esc，走完再从头来
+	if f := RenderSurface(look, sf, 150*time.Millisecond); f.Pix[0] != red || f.Pix[1] != (core.RGB{}) {
+		t.Fatalf("第二步应该只亮 esc：%v", f.Pix)
+	}
+	if f := RenderSurface(look, sf, 200*time.Millisecond); f.Pix[1] != red {
+		t.Fatalf("走完应该从头来：%v", f.Pix)
+	}
+	if Idle(look, sf) {
+		t.Fatal("选了键就不算空闲")
+	}
+}
+
+// 流光反过来之后，光头应该出现在另一头。
+func TestRenderSurfaceReverse(t *testing.T) {
+	sf := device.Surface{Kind: device.SurfaceKeys}
+	for i := 0; i < 10; i++ {
+		sf.Keys = append(sf.Keys, device.KeyPos{X: float64(i), W: 1, H: 1})
+	}
+	in := core.Intent{Kind: core.IntentSweep, Color: core.RGB{R: 255}, Period: time.Second}
+	at := 300 * time.Millisecond
+	a := RenderSurface(core.Look{Keys: in}, sf, at)
+	in.Reverse = true
+	b := RenderSurface(core.Look{Keys: in}, sf, at)
+	for i := range a.Pix {
+		if a.Pix[i] != b.Pix[len(b.Pix)-1-i] {
+			t.Fatalf("反过来应该是左右镜像：\n%v\n%v", a.Pix, b.Pix)
+		}
+	}
+}
+
+// 逐帧动画：循环的按时间取帧，只播一遍的停在最后一帧。
+func TestRenderFrames(t *testing.T) {
+	a, b := make([]uint8, 36), make([]uint8, 36)
+	a[0], b[35] = 255, 136
+	in := core.Intent{Kind: core.IntentFrames, Color: core.RGB{R: 255}, Frames: [][]uint8{a, b}, FrameDur: 100 * time.Millisecond}
+	lit := func(in core.Intent, at time.Duration) (first, last core.RGB) {
+		f := Render(in, device.Caps{Width: 6, Height: 6, Color: device.ColorRGB}, at)
+		return f.Pix[0], f.Pix[35]
+	}
+	if p, q := lit(in, 0); p.R != 255 || q.R != 0 {
+		t.Fatalf("第一帧不对：%v %v", p, q)
+	}
+	if p, q := lit(in, 150*time.Millisecond); p.R != 0 || q.R != 136 {
+		t.Fatalf("第二帧应该按亮度缩放：%v %v", p, q)
+	}
+	if p, _ := lit(in, 200*time.Millisecond); p.R != 255 {
+		t.Fatal("循环的应该回到第一帧")
+	}
+	in.Once = true
+	if p, q := lit(in, time.Hour); p.R != 0 || q.R != 136 {
+		t.Fatal("只播一遍的应该停在最后一帧")
+	}
+	if Loop(in) == 0 || Tick(in) != 100*time.Millisecond {
+		t.Fatalf("预览要知道一圈多长、一帧多久：%v %v", Loop(in), Tick(in))
+	}
+}

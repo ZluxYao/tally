@@ -8,7 +8,7 @@ import {
   type Preview,
   type Profile,
 } from "./api";
-import { KeyboardMap } from "./KeyboardMap";
+import { KeyboardMap, type Choose } from "./KeyboardMap";
 import { Matrix } from "./Matrix";
 import { BTN } from "./text";
 
@@ -42,13 +42,22 @@ export function matrixBody(m: MatrixEffect): MatrixEffect {
     effect: m.effect,
     color: m.color,
     period_ms: m.period_ms,
-    cells: m.cells,
-    anim: m.anim,
+    frames: m.frames,
+    frame_ms: m.frame_ms,
+    once: m.once,
   };
 }
 
 export function keysBody(k: KeysEffect): KeysEffect {
-  return { effect: k.effect, color: k.color, period_ms: k.period_ms };
+  return {
+    effect: k.effect,
+    color: k.color,
+    period_ms: k.period_ms,
+    steps: k.steps,
+    frame_ms: k.frame_ms,
+    reverse: k.reverse,
+    width: k.width,
+  };
 }
 
 /** 点阵效果的预览。big 是编辑区的大屏，否则是列表里的缩略图。 */
@@ -97,10 +106,12 @@ interface KbProps {
   matrix: MatrixEffect | null;
   keys: KeysEffect | null;
   big?: boolean;
+  /** 给了就能在图上点键：自己选键的背光效果用 */
+  choose?: Choose;
 }
 
 /** 整把键盘的预览：按界面正在看的那把键盘渲染，点阵和背光各画各的。 */
-export function KbPreview({ profile, matrix, keys, big }: KbProps) {
+export function KbPreview({ profile, matrix, keys, big, choose }: KbProps) {
   const [pv, setPv] = useState<KeyboardPreview | null>(null);
   const body = JSON.stringify({
     matrix: matrix && matrixBody(matrix),
@@ -132,6 +143,7 @@ export function KbPreview({ profile, matrix, keys, big }: KbProps) {
       <KeyboardMap
         profile={profile}
         frame={surfaces ? { connected: false, surfaces } : null}
+        choose={choose}
       />
     </div>
   );

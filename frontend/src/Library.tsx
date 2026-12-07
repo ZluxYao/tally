@@ -27,6 +27,7 @@ interface Props<T extends Item> {
   items: T[];
   selected: string;
   onSelect: (id: string) => void;
+  /** 名字前面的小标记。故意不是动画预览：一个库几十项各自轮播太吃性能，预览只在右边放一份 */
   thumb: (item: T) => ReactNode;
   /** 名字下面那一行小字，一般是效果名 */
   sub: (item: T) => string;

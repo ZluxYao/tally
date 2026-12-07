@@ -34,12 +34,12 @@ func TestShapesOn6x6(t *testing.T) {
 		cells [][2]int
 		want  string
 	}{
-		{"对号是用户挑定的手写样子，中间有一竖", core.IntentCheck, nil, "" +
+		{"对号是短边往下两格、一条斜线挑到右上角", core.IntentCheck, nil, "" +
 			".....#\n" +
 			"....#.\n" +
-			"#..#..\n" +
-			".#.#..\n" +
-			"..##..\n" +
+			"...#..\n" +
+			"#.#...\n" +
+			".#....\n" +
 			"......\n"},
 		{"叉号两条对角线从角到角铺满整屏", core.IntentCross, nil, "" +
 			"#....#\n" +

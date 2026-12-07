@@ -59,10 +59,12 @@ export interface MatrixEffect {
   effect: string;
   color: string;
   period_ms?: number;
-  /** 自己画的图案；对号、叉号不带时用预设 */
-  cells?: Cell[];
-  /** 效果是 anim 时选的是动画库里的哪一个 */
-  anim?: string;
+  /** 逐帧动画的各帧：每帧六组十六进制数字，一组一行、一位一格，0 是灭、f 是最亮 */
+  frames?: string[];
+  /** 每帧（点阵）或每步（背光的自己选键）停多少毫秒 */
+  frame_ms?: number;
+  /** 只播一遍，停在最后一帧 */
+  once?: boolean;
 }
 
 /** 一个背光效果的内容，不带 id 和名字。 */
@@ -70,6 +72,13 @@ export interface KeysEffect {
   effect: string;
   color: string;
   period_ms?: number;
+  /** 效果是 pick（自己选键）时的各步，每步是要点亮的键的 id */
+  steps?: string[][];
+  frame_ms?: number;
+  /** 按位置算的效果反过来走 */
+  reverse?: boolean;
+  /** 光头或波长占整板宽度的比例，0 或不带表示默认 */
+  width?: number;
 }
 
 /** 点阵效果库里的一项。 */
@@ -99,10 +108,10 @@ export interface LookEvent {
   scene: string;
 }
 
-/** 动画库里的一个动画。名字由后端给，界面不维护这张表。 */
-export interface Anim {
-  id: string;
+/** 新建点阵效果时可以套用的模板。帧由后端给，界面不维护这张表。 */
+export interface MatrixTemplate {
   name: string;
+  effect: MatrixEffect;
 }
 
 /** 已知的来源。用户的事件里也可能有不在这张表里的 id。 */
@@ -116,20 +125,25 @@ export interface LooksDoc {
   kinds: string[];
   matrix_effects: string[];
   keys_effects: string[];
-  anims: Anim[];
   /** 画板边长 */
   grid: number;
-  /** 对号、叉号的预设图案 */
-  presets: Record<string, Cell[]>;
+  matrix_templates: MatrixTemplate[];
+  /** 内置点阵效果出厂时的样子，键是 id；改坏了恢复用 */
+  matrix_presets: Record<string, MatrixEffect>;
   sources: SourceInfo[];
   matrix: MatrixLook[];
   keys: KeysLook[];
   scenes: Scene[];
   events: LookEvent[];
+  /** 默认场景的 id：什么都没触发时显示它，空串表示不显示 */
+  idle: string;
 }
 
 /** PUT /v1/looks 收的部分：整份替换 */
-export type LooksBody = Pick<LooksDoc, "matrix" | "keys" | "scenes" | "events">;
+export type LooksBody = Pick<
+  LooksDoc,
+  "matrix" | "keys" | "scenes" | "events" | "idle"
+>;
 
 /** 在键盘上演示：三选一 */
 export type DemoTarget =

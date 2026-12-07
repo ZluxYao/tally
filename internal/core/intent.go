@@ -27,6 +27,9 @@ const (
 	IntentClaude IntentKind = "claude"
 	// IntentAnim 播放动画库里的一个逐帧动画，是哪一个看 Intent.Anim。
 	IntentAnim IntentKind = "anim"
+	// IntentFrames 播放 Intent.Frames 里带着的逐帧动画。点阵效果库里的条目都是它（进度条除外）：
+	// 上面那些转圈、对号是旧的公式效果，进库时由 Bake 烤成帧，用户才能一格一格改。
+	IntentFrames IntentKind = "frames"
 
 	// 下面几种只在逐键背光上有意义，见 ADR 0005。画在点阵上时按不显示处理。
 
@@ -42,6 +45,8 @@ const (
 	IntentRainbow IntentKind = "rainbow"
 	// IntentFollow 跟随点阵：把点阵那一帧按按键的物理位置铺到键盘上，不用 Intent.Color。
 	IntentFollow IntentKind = "follow"
+	// IntentPick 自己选键：按 Intent.Steps 一步一步点亮列到的键。背光版的逐帧动画。
+	IntentPick IntentKind = "pick"
 )
 
 // PatternGrid 是图案的设计网格边长。
@@ -51,12 +56,12 @@ const (
 // 别的尺寸的屏由渲染层按比例缩放。
 const PatternGrid = 6
 
-// CheckCells 是默认对号，顺序就是「画出来」的笔顺：短边往下，底部拐上来，
-// 竖着往上走两格，再斜着挑到右上角。
+// CheckCells 是默认对号，顺序就是「画出来」的笔顺：短边往下两格，拐过来一条斜线挑到右上角。
 //
-// 这是用户在真机上挑定的形状，不是算出来的，别换成斜线公式——
-// 中间那一竖斜线画不出来，而它正是这个对号看着「像手写」的原因。
-var CheckCells = [][2]int{{0, 2}, {1, 3}, {2, 4}, {3, 4}, {3, 3}, {3, 2}, {4, 1}, {5, 0}}
+// 以前的版本中间多一竖（拐上来之后先竖着走两格再斜出去），当时是用户在真机上挑的，
+// 理由是「像手写」。后来用户看着它觉得不像对号，改成了现在这条干净的斜线。
+// 6×6 上能认出来的对号基本只有这一种画法，别再往里加笔画。
+var CheckCells = [][2]int{{0, 3}, {1, 4}, {2, 3}, {3, 2}, {4, 1}, {5, 0}}
 
 // CrossCells 是默认叉号：两条对角线从角到角铺满整屏，先画左上到右下，再画右上到左下。
 // 臂长拉满之后，中间交叉的那一团就不显眼了；缩在中间的版本看着像一个色块。
@@ -132,6 +137,22 @@ type Intent struct {
 	Cells [][2]int
 	// Anim 是动画库里的动画 ID，只有 IntentAnim 用它。
 	Anim string
+	// Frames 是逐帧动画的各帧，只有 IntentFrames 用它：每帧是 PatternGrid 网格上的亮度，
+	// 行优先，0 是灭、255 是最亮，乘到 Color 上。共享底层数组，谁都不许就地改。
+	Frames [][]uint8
+	// FrameDur 是每帧（IntentFrames）或每一步（IntentPick）停留多久，0 表示用默认值。
+	FrameDur time.Duration
+	// Once 表示逐帧动画只播一遍、停在最后一帧，否则循环。
+	Once bool
+	// Steps 是「自己选键」的各步，每步是要点亮的键的 id（键盘文件里的 id，例如 "esc"、"w"）。
+	// 只有一步就是常亮。用键的 id 而不是灯号：灯号是某一把键盘的走线顺序，
+	// 换一把键盘就不是同一个键了。共享底层数组，谁都不许就地改。
+	Steps [][]string
+	// Reverse 把按位置算的背光效果反过来：流光从右往左，炸开变成从两边往中间收。
+	Reverse bool
+	// Width 是按位置算的背光效果的宽度，占整板宽度的比例：流光是光头多宽，
+	// 明暗波和彩虹是一个波长多宽。0 表示用默认值。
+	Width float64
 	// Text 只有支持文字的设备才会用到。
 	Text string
 }

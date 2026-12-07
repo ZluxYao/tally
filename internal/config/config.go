@@ -164,6 +164,8 @@ func LoadRules() (rules.Set, error) {
 	if err := json.Unmarshal(data, &set); err != nil {
 		return rules.Set{}, fmt.Errorf("规则文件 %s 有问题（改正它，或者删掉让 tally 用回预设）: %w", path, err)
 	}
+	// 文件是旧版本存的话，把后来新增的内置预设补进去。只在内存里补，下次保存才落盘
+	set.Seed()
 	return set, nil
 }
 

@@ -23,13 +23,20 @@ export interface Pick {
   onPick: (id: string) => void
 }
 
+/** 自己选键：键变成能点的开关。亮不亮照旧看后端的帧，这里只负责把点击报出去。 */
+export interface Choose {
+  chosen: string[]
+  onToggle: (id: string) => void
+}
+
 interface Props {
   profile: Profile
   frame: KeyboardFrame | null
   pick?: Pick
+  choose?: Choose
 }
 
-export function KeyboardMap({ profile, frame, pick }: Props) {
+export function KeyboardMap({ profile, frame, pick, choose }: Props) {
   const modules = profile.modules ?? []
   const { W, H } = useMemo(() => {
     let W = 0
@@ -67,6 +74,40 @@ export function KeyboardMap({ profile, frame, pick }: Props) {
           const color = on ? lift(c!) : ''
           // 键帽上能放几个字：太窄的键（方向键旁的缝、1 键宽放长名字）宁可不写
           const fits = k.label.length <= Math.max(1, Math.floor(k.w * 5))
+          if (choose && !pick) {
+            const sel = choose.chosen.includes(k.id)
+            return (
+              <div
+                key={k.id}
+                className="absolute"
+                style={{ left: pct(k.x, W), top: pct(k.y, H), width: pct(k.w, W), height: pct(k.h, H), padding: `${u * 0.045}cqw` }}
+              >
+                <button
+                  type="button"
+                  aria-pressed={sel}
+                  aria-label={k.label || k.id}
+                  onClick={() => choose.onToggle(k.id)}
+                  className={`keycap h-full w-full cursor-pointer ${on ? 'keycap-on' : ''}`}
+                  style={{
+                    borderRadius: `${u * 0.14}cqw`,
+                    fontSize: `${u * 0.24}cqw`,
+                    padding: `${u * 0.1}cqw ${u * 0.12}cqw`,
+                    ...(on
+                      ? {
+                          background: `color-mix(in srgb, ${color} 42%, #fbfbfc)`,
+                          borderColor: `color-mix(in srgb, ${color} 70%, #fbfbfc)`,
+                          boxShadow: `0 0 ${u * 0.32}cqw ${color}`,
+                        }
+                      : null),
+                    // 选中了但帧还没回来（或者这颗键没有灯）时也要看得出选中了
+                    ...(sel && !on ? { borderColor: '#111' } : null),
+                  }}
+                >
+                  {fits && <span className="keycap-label">{k.label}</span>}
+                </button>
+              </div>
+            )
+          }
           if (pick) {
             const n = pick.assigned[k.id]
             const done = n != null

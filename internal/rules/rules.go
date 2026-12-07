@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -44,16 +45,24 @@ var Kinds = []core.Kind{
 	core.KindBusy, core.KindWaiting, core.KindDone, core.KindFailed, core.KindProgress,
 }
 
-// MatrixEffects 是点阵效果库里可选的效果，顺序就是界面上的排列顺序。
-var MatrixEffects = []core.IntentKind{
+// MatrixEffects 是点阵效果库里条目的种类：逐帧动画，和进度条。
+//
+// 进度条是唯一的例外：它画多长取决于运行时的进度，没法预先画成帧。
+// 别的以前都是写死的公式效果，用户只能改颜色和速度；现在一律是帧，能一格一格改。
+var MatrixEffects = []core.IntentKind{core.IntentFrames, core.IntentProgress}
+
+// matrixInput 是解析点阵效果时认的写法：现在的两种，加上旧文件里的公式效果。
+// 旧的读进来就由 core.Bake 烤成帧，之后存下去的只有上面两种。
+var matrixInput = []core.IntentKind{
+	core.IntentFrames, core.IntentProgress,
 	core.IntentSpinner, core.IntentClaude, core.IntentAnim, core.IntentBreathe, core.IntentCheck, core.IntentCross,
-	core.IntentPattern, core.IntentProgress, core.IntentSolid, core.IntentOff,
+	core.IntentPattern, core.IntentSolid, core.IntentOff,
 }
 
 // KeysEffects 是背光效果库里可选的效果，顺序就是界面上的排列顺序。
 var KeysEffects = []core.IntentKind{
 	core.IntentSweep, core.IntentFill, core.IntentBurst, core.IntentBreathe, core.IntentWave, core.IntentRainbow,
-	core.IntentFollow, core.IntentProgress, core.IntentSolid, core.IntentOff,
+	core.IntentFollow, core.IntentPick, core.IntentProgress, core.IntentSolid, core.IntentOff,
 }
 
 const (
@@ -91,7 +100,7 @@ type Scene struct {
 // Event 是事件表里的一条：来源 + 状态 → 场景。
 type Event struct {
 	// Sources 为空表示任意来源；否则要求造成这个状态的事件**全部**来自这些来源。
-	Sources []string `json:"sources"`
+	Sources []string  `json:"sources"`
 	Kind    core.Kind `json:"kind"`
 	Scene   string    `json:"scene"`
 }
@@ -106,6 +115,91 @@ type Set struct {
 	Scenes []Scene
 	// Events 是有序的，从上往下第一条匹配的生效。
 	Events []Event
+	// Idle 是默认场景的 id：没有一条事件对得上时（最常见的是空闲）显示它，空串表示不显示。
+	Idle string
+	// Seeded 记着这一套已经补到第几批内置预设了，见 Seed。
+	Seeded int
+}
+
+// builtinLevel 是当前的内置预设批次。第 1 批是旧的六个状态，第 2 批加了问号、声波、扫描。
+// 以后再加内置预设就加一批，老用户的库里会自动多出来，他们删掉的不会再回来。
+const builtinLevel = 3
+
+// questionCells 是问号，顺序就是笔顺：从左上的钩起笔，绕过顶，斜着收到中间，最后点一点。
+var questionCells = [][2]int{{1, 1}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {4, 1}, {3, 2}, {2, 3}, {2, 5}}
+
+// colorScan 是扫描用的紫色。
+var colorScan = core.RGB{R: 0xa0, G: 0x50, B: 0xff}
+
+// colorIdle、colorIdleKeys 是待机用的颜色。背光那个故意很暗：
+// 待机是一直亮着的，背光的亮度又不跟亮度滑块走，太亮了晃眼。
+var (
+	colorIdle     = core.RGB{R: 0x78, G: 0xb4, B: 0xff}
+	colorIdleKeys = core.RGB{R: 0x10, G: 0x30, B: 0x50}
+)
+
+// idleFrames 是待机的点阵动画：中间四格慢慢地明暗，像一颗待机指示灯。
+// 不灭到底也不亮到头：它要的是「还开着」，不是引人注意。
+func idleFrames() core.Intent {
+	const n = 16
+	in := core.Intent{Kind: core.IntentFrames, Color: colorIdle, FrameDur: 150 * time.Millisecond}
+	for i := 0; i < n; i++ {
+		// 16 档里的第 2 到第 9 档
+		v := uint8(math.Round(2+7*(0.5-0.5*math.Cos(2*math.Pi*float64(i)/n)))) * 17
+		g := make([]uint8, core.PatternGrid*core.PatternGrid)
+		for _, c := range [][2]int{{2, 2}, {3, 2}, {2, 3}, {3, 3}} {
+			g[c[1]*core.PatternGrid+c[0]] = v
+		}
+		in.Frames = append(in.Frames, g)
+	}
+	return in
+}
+
+// Seed 把这一套还没见过的内置预设补进库里。
+//
+// 为什么不是每次加载都把缺的内置项补回来：那样用户删掉一个内置预设，重启它又回来了。
+// 所以按批次记：只补比 Seeded 新的批次，补过就不再管。同 id 已经存在的不动（用户可能改过）。
+// 只往三个库里加，不加事件——新预设要不要用、给哪个来源用，是用户的事。
+func (s *Set) Seed() {
+	if s.Seeded >= builtinLevel {
+		return
+	}
+	type extra struct {
+		level      int
+		slug, name string
+		matrix     core.Intent
+		keys       core.Intent
+	}
+	extras := []extra{
+		{2, "question", "问号",
+			core.Intent{Kind: core.IntentPattern, Color: colorWaiting, Cells: questionCells},
+			core.Intent{Kind: core.IntentBreathe, Color: colorWaiting}},
+		{2, "wave", "声波",
+			core.Intent{Kind: core.IntentAnim, Anim: "wave_bars", Color: colorDone},
+			core.Intent{Kind: core.IntentWave, Color: colorDone}},
+		{2, "scan", "扫描",
+			core.Intent{Kind: core.IntentAnim, Anim: "scan_line", Color: colorScan},
+			core.Intent{Kind: core.IntentSweep, Color: colorScan}},
+		// 待机：给「默认场景」用的。只进库，不替用户设成默认——什么都没触发时要不要亮，是用户的事
+		{3, "idle", "待机", idleFrames(),
+			core.Intent{Kind: core.IntentBreathe, Color: colorIdleKeys, Period: 5 * time.Second}},
+	}
+	for _, e := range extras {
+		if e.level <= s.Seeded {
+			continue
+		}
+		m, k, sc := "m-"+e.slug, "k-"+e.slug, "s-"+e.slug
+		if _, ok := find(s.Matrix, m); !ok {
+			s.Matrix = append(s.Matrix, Effect{ID: m, Name: e.name, Intent: core.Bake(e.matrix)})
+		}
+		if _, ok := find(s.Keys, k); !ok {
+			s.Keys = append(s.Keys, Effect{ID: k, Name: e.name, Intent: e.keys})
+		}
+		if !slices.ContainsFunc(s.Scenes, func(x Scene) bool { return x.ID == sc }) {
+			s.Scenes = append(s.Scenes, Scene{ID: sc, Name: e.name, Matrix: m, Keys: k})
+		}
+	}
+	s.Seeded = builtinLevel
 }
 
 // legacy 是旧模型里的状态，按原来界面上的顺序。迁移和开箱预设都从它出发。
@@ -163,7 +257,7 @@ func migrate(old map[core.Kind]core.Intent) Set {
 		if !ok || in.Kind == "" {
 			in = core.Intent{Kind: core.IntentOff}
 		}
-		s.Matrix = append(s.Matrix, Effect{ID: "m-" + l.slug, Name: l.name, Intent: in})
+		s.Matrix = append(s.Matrix, Effect{ID: "m-" + l.slug, Name: l.name, Intent: core.Bake(in)})
 		s.Keys = append(s.Keys, Effect{ID: "k-" + l.slug, Name: l.name, Intent: keysFor(in)})
 		s.Scenes = append(s.Scenes, Scene{ID: "s-" + l.slug, Name: l.name, Matrix: "m-" + l.slug, Keys: "k-" + l.slug})
 		if l.kind == kindBusyClaude {
@@ -173,6 +267,8 @@ func migrate(old map[core.Kind]core.Intent) Set {
 		}
 	}
 	s.Events = append(first, rest...)
+	s.Seeded = 1
+	s.Seed()
 	return s
 }
 
@@ -227,6 +323,12 @@ func (s Set) Look(a core.Aggregate) core.Look {
 		look, _ := s.SceneLook(e.Scene)
 		return live(look, a)
 	}
+	// 没有事件对得上：用默认场景，没设就不显示
+	if s.Idle != "" {
+		if look, ok := s.SceneLook(s.Idle); ok {
+			return live(look, a)
+		}
+	}
 	return offLook()
 }
 
@@ -276,6 +378,88 @@ type item struct {
 	Cells    [][2]int `json:"cells,omitempty"`
 	// Anim 只有效果是 anim 时才有，值是动画库里的 ID。
 	Anim string `json:"anim,omitempty"`
+	// Frames 只有逐帧动画有：每帧六组十六进制数字，一组一行、一位一格，0 是灭、f 是最亮。
+	Frames []string `json:"frames,omitempty"`
+	// FrameMs 是每帧（逐帧动画）或每步（自己选键）多少毫秒。
+	FrameMs int64 `json:"frame_ms,omitempty"`
+	Once    bool  `json:"once,omitempty"`
+	// Steps 只有背光的「自己选键」有，每步是一批键的 id。
+	Steps [][]string `json:"steps,omitempty"`
+	// Lit 是 Steps 之前的写法（只有一步），只读不写。
+	Lit     []string `json:"lit,omitempty"`
+	Reverse bool     `json:"reverse,omitempty"`
+	Width   float64  `json:"width,omitempty"`
+}
+
+// MarshalJSON 把一个效果写成库里一项的形状。
+func (e Effect) MarshalJSON() ([]byte, error) { return json.Marshal(toItem(e)) }
+
+// encodeFrame 把一帧亮度写成六组十六进制数字。
+func encodeFrame(g []uint8) string {
+	var b strings.Builder
+	for i, v := range g {
+		if i > 0 && i%core.PatternGrid == 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteByte("0123456789abcdef"[(int(v)+8)/17])
+	}
+	return b.String()
+}
+
+// decodeFrame 是 encodeFrame 的反操作，空格可有可无。
+func decodeFrame(s string) ([]uint8, error) {
+	g := make([]uint8, 0, core.PatternGrid*core.PatternGrid)
+	for _, c := range s {
+		switch {
+		case c == ' ':
+		case c >= '0' && c <= '9':
+			g = append(g, uint8(c-'0')*17)
+		case c >= 'a' && c <= 'f':
+			g = append(g, uint8(c-'a'+10)*17)
+		default:
+			return nil, fmt.Errorf("帧里有不认识的字符 %q，只能是 0-9 和 a-f", c)
+		}
+	}
+	if len(g) != core.PatternGrid*core.PatternGrid {
+		return nil, fmt.Errorf("一帧要正好 %d 格，这一帧有 %d 格", core.PatternGrid*core.PatternGrid, len(g))
+	}
+	return g, nil
+}
+
+// Template 是新建点阵效果时可以拿来当起点的一段动画。
+type Template struct {
+	Name   string `json:"name"`
+	Effect Effect `json:"effect"`
+}
+
+// MatrixTemplates 返回新建点阵效果时的模板：以前那些写死的效果和动画库里的动画，
+// 都烤成了帧。它们不占用户的库，挑一个新建出来就是自己的，随便改。
+func MatrixTemplates() []Template {
+	one := func(name string, in core.Intent) Template {
+		return Template{Name: name, Effect: Effect{Name: name, Intent: core.Bake(in)}}
+	}
+	out := []Template{
+		one("转圈", core.Intent{Kind: core.IntentSpinner, Color: colorBusy}),
+		one("呼吸", core.Intent{Kind: core.IntentBreathe, Color: colorWaiting}),
+		one("对号", core.Intent{Kind: core.IntentCheck, Color: colorDone}),
+		one("叉号", core.Intent{Kind: core.IntentCross, Color: colorFailed}),
+		one("问号", core.Intent{Kind: core.IntentPattern, Color: colorWaiting, Cells: questionCells}),
+		one("星号", core.Intent{Kind: core.IntentClaude, Color: colorClaude}),
+		one("常亮", core.Intent{Kind: core.IntentSolid, Color: colorBusy}),
+	}
+	for _, a := range core.Anims {
+		out = append(out, one(a.Name, core.Intent{Kind: core.IntentAnim, Anim: a.ID, Color: colorClaude}))
+	}
+	return append(out, Template{Name: "进度条", Effect: Effect{Name: "进度条", Intent: core.Intent{Kind: core.IntentProgress, Color: colorBusy}}})
+}
+
+// MatrixPresets 返回内置点阵效果出厂时的样子，键是 id。改坏了靠它恢复。
+func MatrixPresets() map[string]Effect {
+	out := map[string]Effect{}
+	for _, e := range Default().Matrix {
+		out[e.ID] = e
+	}
+	return out
 }
 
 // doc 是新格式的文件。
@@ -285,6 +469,9 @@ type doc struct {
 	Keys    []item  `json:"keys"`
 	Scenes  []Scene `json:"scenes"`
 	Events  []Event `json:"events"`
+	Idle    string  `json:"idle"`
+	// Builtins 是 Set.Seeded。旧文件里没有，按第 1 批算。
+	Builtins int `json:"builtins,omitempty"`
 }
 
 func toItem(e Effect) item {
@@ -292,19 +479,30 @@ func toItem(e Effect) item {
 	if in.Kind == "" {
 		in.Kind = core.IntentOff
 	}
-	return item{
+	out := item{
 		ID: e.ID, Name: e.Name,
 		Effect:   string(in.Kind),
 		Color:    fmt.Sprintf("#%02x%02x%02x", in.Color.R, in.Color.G, in.Color.B),
 		PeriodMs: in.Period.Milliseconds(),
 		Cells:    in.Cells,
 		Anim:     in.Anim,
+		Once:     in.Once,
+		Steps:    in.Steps,
+		Reverse:  in.Reverse,
+		Width:    in.Width,
 	}
+	for _, g := range in.Frames {
+		out.Frames = append(out.Frames, encodeFrame(g))
+	}
+	if in.Kind == core.IntentFrames || in.Kind == core.IntentPick {
+		out.FrameMs = in.FrameDur.Milliseconds()
+	}
+	return out
 }
 
 // MarshalJSON 写成 ADR 0005 里的新格式。
 func (s Set) MarshalJSON() ([]byte, error) {
-	d := doc{Version: 2, Matrix: []item{}, Keys: []item{}, Scenes: []Scene{}, Events: []Event{}}
+	d := doc{Version: 2, Matrix: []item{}, Keys: []item{}, Scenes: []Scene{}, Events: []Event{}, Idle: s.Idle, Builtins: s.Seeded}
 	for _, e := range s.Matrix {
 		d.Matrix = append(d.Matrix, toItem(e))
 	}
@@ -343,13 +541,16 @@ func (s *Set) UnmarshalJSON(data []byte) error {
 	}
 	var out Set
 	var err error
-	if out.Matrix, err = parseLib(d.Matrix, MatrixEffects, "点阵效果"); err != nil {
+	if out.Matrix, err = parseLib(d.Matrix, matrixInput, "点阵效果", core.Bake); err != nil {
 		return err
 	}
-	if out.Keys, err = parseLib(d.Keys, KeysEffects, "背光效果"); err != nil {
+	if out.Keys, err = parseLib(d.Keys, KeysEffects, "背光效果", nil); err != nil {
 		return err
 	}
-	out.Scenes, out.Events = d.Scenes, d.Events
+	out.Scenes, out.Events, out.Idle = d.Scenes, d.Events, d.Idle
+	// 这里只记批次，不补内置预设：界面每次保存也走这里，在这儿补的话删掉的又会回来。
+	// 补是加载配置文件时的事，见 config.LoadRules
+	out.Seeded = max(d.Builtins, 1)
 	if err := out.check(); err != nil {
 		return err
 	}
@@ -370,7 +571,7 @@ func (s *Set) unmarshalLegacy(top map[string]json.RawMessage) error {
 		if err := json.Unmarshal(raw, &it); err != nil {
 			return fmt.Errorf("状态 %s 的格式不对: %w", name, err)
 		}
-		in, err := parseIntent(it, MatrixEffects)
+		in, err := parseIntent(it, matrixInput)
 		if err != nil {
 			return fmt.Errorf("状态 %s：%w", name, err)
 		}
@@ -380,7 +581,7 @@ func (s *Set) unmarshalLegacy(top map[string]json.RawMessage) error {
 	return nil
 }
 
-func parseLib(items []item, allowed []core.IntentKind, what string) ([]Effect, error) {
+func parseLib(items []item, allowed []core.IntentKind, what string, fix func(core.Intent) core.Intent) ([]Effect, error) {
 	if len(items) > maxItems {
 		return nil, fmt.Errorf("%s太多了，最多 %d 个", what, maxItems)
 	}
@@ -399,6 +600,9 @@ func parseLib(items []item, allowed []core.IntentKind, what string) ([]Effect, e
 		if err != nil {
 			return nil, fmt.Errorf("%s「%s」：%w", what, name, err)
 		}
+		if fix != nil {
+			in = fix(in)
+		}
 		out = append(out, Effect{ID: it.ID, Name: name, Intent: in})
 	}
 	return out, nil
@@ -416,7 +620,10 @@ func checkIDName(id, name, what string) (string, error) {
 }
 
 // ParseMatrix 解析并校验一个点阵效果（不看 id 和 name），给预览用。
-func ParseMatrix(raw []byte) (core.Intent, error) { return parseRaw(raw, MatrixEffects) }
+func ParseMatrix(raw []byte) (core.Intent, error) {
+	in, err := parseRaw(raw, matrixInput)
+	return core.Bake(in), err
+}
 
 // ParseKeys 解析并校验一个背光效果（不看 id 和 name），给预览用。
 func ParseKeys(raw []byte) (core.Intent, error) { return parseRaw(raw, KeysEffects) }
@@ -451,16 +658,78 @@ func parseIntent(it item, allowed []core.IntentKind) (core.Intent, error) {
 	if err != nil {
 		return core.Intent{}, fmt.Errorf("图案不对: %w", err)
 	}
-	// 别的效果带了 anim 就丢掉，理由和 cells 一样：界面切换效果时可能顺手带过来
-	anim := ""
-	if effect == core.IntentAnim {
+	out := core.Intent{Kind: effect, Color: color, Period: period, Cells: cells}
+	// 别的效果带了 anim、frames、steps 就丢掉，理由和 cells 一样：界面切换效果时可能顺手带过来
+	dur := time.Duration(it.FrameMs) * time.Millisecond
+	if dur != 0 && (dur < core.MinFrameDur || dur > core.MaxFrameDur) {
+		return core.Intent{}, fmt.Errorf("每帧 %d 毫秒超出范围，要在 %d 到 %d 之间",
+			it.FrameMs, core.MinFrameDur.Milliseconds(), core.MaxFrameDur.Milliseconds())
+	}
+	if dur == 0 {
+		dur = core.DefaultFrameDur
+	}
+	switch effect {
+	case core.IntentAnim:
 		if _, ok := core.FindAnim(it.Anim); !ok {
 			return core.Intent{}, fmt.Errorf("选的动画 %q 不在动画库里，可选的是 %v", it.Anim, animIDs())
 		}
-		anim = it.Anim
+		out.Anim = it.Anim
+
+	case core.IntentFrames:
+		if len(it.Frames) == 0 || len(it.Frames) > core.MaxFrames {
+			return core.Intent{}, fmt.Errorf("逐帧动画要有 1 到 %d 帧", core.MaxFrames)
+		}
+		for i, s := range it.Frames {
+			g, err := decodeFrame(s)
+			if err != nil {
+				return core.Intent{}, fmt.Errorf("第 %d 帧不对: %w", i+1, err)
+			}
+			out.Frames = append(out.Frames, g)
+		}
+		out.FrameDur, out.Once, out.Period = dur, it.Once, 0
+
+	case core.IntentPick:
+		steps := it.Steps
+		if len(steps) == 0 && len(it.Lit) > 0 {
+			steps = [][]string{it.Lit}
+		}
+		if len(steps) == 0 || len(steps) > core.MaxFrames {
+			return core.Intent{}, fmt.Errorf("「自己选键」要有 1 到 %d 步", core.MaxFrames)
+		}
+		total := 0
+		for i, step := range steps {
+			if len(step) > maxLit {
+				return core.Intent{}, fmt.Errorf("第 %d 步选的键太多了，最多 %d 个", i+1, maxLit)
+			}
+			seen := map[string]bool{}
+			for _, id := range step {
+				if !keyIDPattern.MatchString(id) || seen[id] {
+					return core.Intent{}, fmt.Errorf("第 %d 步选的键 %q 不对：要是键盘文件里键的 id，而且不能重复", i+1, id)
+				}
+				seen[id] = true
+			}
+			total += len(step)
+		}
+		// 某一步可以一个键都不亮（用来做闪烁），但不能每一步都空着
+		if total == 0 {
+			return core.Intent{}, errors.New("「自己选键」至少要选一个键")
+		}
+		out.Steps, out.FrameDur, out.Period = steps, dur, 0
+
+	case core.IntentSweep, core.IntentFill, core.IntentBurst, core.IntentWave, core.IntentRainbow:
+		if it.Width < 0 || it.Width > 1 {
+			return core.Intent{}, fmt.Errorf("宽度 %g 超出范围，要在 0 到 1 之间（0 表示用默认宽度）", it.Width)
+		}
+		out.Reverse, out.Width = it.Reverse, it.Width
 	}
-	return core.Intent{Kind: effect, Color: color, Period: period, Cells: cells, Anim: anim}, nil
+	return out, nil
 }
+
+// maxLit 是「自己选键」一步最多选几个键，比任何键盘的键数都多。
+const maxLit = 300
+
+// keyIDPattern 是键的 id 的写法，和键盘文件里的校验一致。
+var keyIDPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 
 // check 校验场景和事件，以及它们的引用。整份一起查，才抓得到
 // 「删了一个还被场景用着的效果」这种悬空引用。
@@ -490,6 +759,9 @@ func (s *Set) check() error {
 		if sc.Keys != "" && !has(s.Keys, sc.Keys) {
 			return fmt.Errorf("场景「%s」用的背光效果 %q 不存在（可能刚被删掉）", name, sc.Keys)
 		}
+	}
+	if _, ok := scenes[s.Idle]; s.Idle != "" && !ok {
+		return fmt.Errorf("默认场景 %q 不存在（可能刚被删掉）", s.Idle)
 	}
 	for i := range s.Events {
 		e := &s.Events[i]
@@ -571,6 +843,9 @@ type Store struct {
 	mu   sync.RWMutex
 	set  Set
 	demo demo
+	// born 是仓库建起来的时刻。空闲没有「从什么时候开始」，默认场景的动画拿它当起点，
+	// 否则相位永远是 0，呼吸和流光都定在第一帧上不动。
+	born time.Time
 }
 
 // demo 是一次「在键盘上试一下」。
@@ -585,7 +860,7 @@ func NewStore(initial Set, save func(Set) error) *Store {
 	if initial.Matrix == nil && initial.Keys == nil && initial.Scenes == nil && initial.Events == nil {
 		initial = Default()
 	}
-	return &Store{set: initial, save: save}
+	return &Store{set: initial, save: save, born: time.Now()}
 }
 
 // Get 返回当前灯效的快照。
@@ -637,7 +912,11 @@ func (st *Store) Resolve(a core.Aggregate, now time.Time) (core.Look, time.Time)
 	if d := st.demo; now.Before(d.until) {
 		return d.look, d.from
 	}
-	return st.set.Look(a), a.Since
+	since := a.Since
+	if since.IsZero() {
+		since = st.born
+	}
+	return st.set.Look(a), since
 }
 
 func (s Set) clone() Set {
@@ -646,6 +925,8 @@ func (s Set) clone() Set {
 		Keys:   slices.Clone(s.Keys),
 		Scenes: slices.Clone(s.Scenes),
 		Events: slices.Clone(s.Events),
+		Idle:   s.Idle,
+		Seeded: s.Seeded,
 	}
 	for i := range out.Events {
 		out.Events[i].Sources = slices.Clone(out.Events[i].Sources)

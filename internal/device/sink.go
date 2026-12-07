@@ -62,6 +62,9 @@ type Surface struct {
 	Caps Caps
 	// Keys 只有 keys 面有，下标就是帧里的像素下标。
 	Keys []KeyPos
+	// Names 是每颗灯所在的键的 id，和 Keys 一一对应，没有键的下标是空串。
+	// 「自己选键」的背光效果靠它把键的 id 对到灯上；不知道时可以为空。
+	Names []string
 }
 
 // Frame 是按某个设备的能力栅格化之后的一帧。

@@ -2,6 +2,7 @@ package render
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	"github.com/ZluxYao/tally/internal/core"
@@ -56,6 +57,9 @@ func RenderKeys(in core.Intent, keys []device.KeyPos, elapsed time.Duration) dev
 			if x < 0 {
 				continue // 这个下标上没有灯
 			}
+			if in.Reverse {
+				x = 1 - x
+			}
 			if v := k(x); v > 0 {
 				f.Pix[i] = Scale(in.Color, math.Min(v, 1))
 			}
@@ -77,19 +81,26 @@ func RenderKeys(in core.Intent, keys []device.KeyPos, elapsed time.Duration) dev
 		// 光头从板子左边外面进、右边外面出，扫完一趟再从左边进来：
 		// 头尾都留在板外，光不会在边上突然消失或凭空出现
 		p := phase(elapsed, pick(in.Period, sweepPeriod))
-		head := -sweepWidth + p*(1+sweepWidth+sweepTail)
-		set(func(x float64) float64 { return keysBase + (1-keysBase)*chase(x, head) })
+		w := width(in, sweepWidth)
+		head := -w + p*(1+w+sweepTail)
+		set(func(x float64) float64 { return keysBase + (1-keysBase)*chase(x, head, w) })
 
 	case core.IntentWave:
 		p := phase(elapsed, pick(in.Period, wavePeriod))
-		set(func(x float64) float64 { return breathe(x/waveLen-p, 0.12) })
+		l := width(in, waveLen)
+		set(func(x float64) float64 { return breathe(x/l-p, 0.12) })
 
 	case core.IntentRainbow:
 		p := phase(elapsed, pick(in.Period, rainbowPeriod))
+		l := width(in, 1)
 		for i, x := range u {
-			if x >= 0 {
-				f.Pix[i] = hue(x - p)
+			if x < 0 {
+				continue
 			}
+			if in.Reverse {
+				x = 1 - x
+			}
+			f.Pix[i] = hue(x/l - p)
 		}
 
 	case core.IntentFill, core.IntentBurst, core.IntentCheck, core.IntentCross, core.IntentPattern:
@@ -107,6 +118,10 @@ func RenderKeys(in core.Intent, keys []device.KeyPos, elapsed time.Duration) dev
 			if in.Kind == core.IntentCross || in.Kind == core.IntentBurst {
 				// 叉号从中间向两侧炸开，和对号的「从左写到右」区分开
 				d = math.Abs(x-0.5) * 2
+				if in.Reverse {
+					// set 已经把 x 翻过一次，对称的东西翻了等于没翻；这里的「反过来」是从两边往中间收
+					d = 1 - d
+				}
 			}
 			if d <= frac {
 				return k
@@ -154,17 +169,25 @@ func spread(keys []device.KeyPos) []float64 {
 func empty(k device.KeyPos) bool { return k.W == 0 && k.H == 0 }
 
 // chase 是追光在 x 处的亮度 0..1：光头处最亮，前沿陡、后面拖一条渐暗的尾巴。
-func chase(x, head float64) float64 {
+func chase(x, head, w float64) float64 {
 	d := head - x
 	switch {
-	case d < -sweepWidth/2:
+	case d < -w/2:
 		return 0 // 光头前面
-	case d <= sweepWidth/2:
+	case d <= w/2:
 		return 1
-	case d <= sweepWidth/2+sweepTail:
-		return 1 - (d-sweepWidth/2)/sweepTail
+	case d <= w/2+sweepTail:
+		return 1 - (d-w/2)/sweepTail
 	}
 	return 0
+}
+
+// width 在 Intent 指定的宽度和默认宽度之间取一个。
+func width(in core.Intent, def float64) float64 {
+	if in.Width > 0 {
+		return in.Width
+	}
+	return def
 }
 
 // breathe 是呼吸曲线：相位 p 下的亮度，在 low..1 之间。
@@ -226,7 +249,29 @@ func RenderSurface(look core.Look, s device.Surface, elapsed time.Duration) devi
 	if look.Keys.Kind == core.IntentFollow {
 		return follow(Render(look.Matrix, followCaps, elapsed), s.Keys)
 	}
+	if look.Keys.Kind == core.IntentPick {
+		return picked(look.Keys, s, elapsed)
+	}
 	return RenderKeys(look.Keys, s.Keys, elapsed)
+}
+
+// picked 画「自己选键」：按时间走到哪一步，那一步列到的键亮，别的灭。
+// 这把键盘上没有的键直接略过——同一个效果换一把配列不同的键盘也要能用。
+func picked(in core.Intent, s device.Surface, elapsed time.Duration) device.Frame {
+	f := device.Frame{W: len(s.Keys), H: 1, Pix: make([]core.RGB, len(s.Keys))}
+	if in.Blink && phase(elapsed, time.Second) >= 0.5 {
+		return f
+	}
+	if len(in.Steps) == 0 {
+		return f
+	}
+	lit := in.Steps[int(elapsed/pick(in.FrameDur, core.DefaultFrameDur))%len(in.Steps)]
+	for i, name := range s.Names {
+		if i < len(f.Pix) && name != "" && slices.Contains(lit, name) {
+			f.Pix[i] = in.Color
+		}
+	}
+	return f
 }
 
 // Idle 报告这个面在这个 Look 下是不是「没东西要显示」。
@@ -264,6 +309,11 @@ func keysLoop(in core.Intent) time.Duration {
 	case core.IntentFill, core.IntentBurst:
 		// 铺完之后还要看得到它在呼吸，所以比点阵的「画完停一会」长
 		return pick(in.Period, drawPeriod) + breathePeriod
+	case core.IntentPick:
+		if len(in.Steps) < 2 {
+			return 0
+		}
+		return pick(in.FrameDur, core.DefaultFrameDur) * time.Duration(len(in.Steps))
 	case core.IntentFollow:
 		return 0 // 跟着点阵走，周期由点阵那一半给
 	}

@@ -1,6 +1,7 @@
 package desktopchat
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -136,16 +137,16 @@ func TestReadChatWithClaudeStillRunning(t *testing.T) {
 		}, at, agg.Put)
 		snap := agg.Snapshot(at)
 		intent := rules.Default().Look(snap).Matrix
-		wantKind := core.IntentSpinner
+		want := core.Intent{Kind: core.IntentSpinner}
 		if i >= 2 {
 			// ChatGPT 这边没有在跑的了，只剩 Claude Code：换成 Claude 星芒
-			wantKind = core.IntentAnim
+			want = core.Intent{Kind: core.IntentAnim, Anim: "spark_writing"}
 		}
 		if step.wantUnread > 0 {
-			wantKind = core.IntentCheck
+			want = core.Intent{Kind: core.IntentCheck}
 		}
-		if snap.Unread != step.wantUnread || intent.Kind != wantKind || intent.Blink != (step.wantUnread > 0) {
-			t.Fatalf("采样 %d：未读 %d，灯效 %+v", i, snap.Unread, intent)
+		if snap.Unread != step.wantUnread || !reflect.DeepEqual(intent.Frames, core.Bake(want).Frames) || intent.Blink != (step.wantUnread > 0) {
+			t.Fatalf("采样 %d：未读 %d，灯效 %s（%d 帧）", i, snap.Unread, intent.Kind, len(intent.Frames))
 		}
 		if i >= 2 && snap.Outstanding != 1 {
 			t.Fatalf("采样 %d：仍在运行的应只有 Claude，得到 %+v", i, snap.Events)
