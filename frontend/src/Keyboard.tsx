@@ -314,7 +314,10 @@ function SurfaceChip({ s, live }: { s: SurfaceInfo; live: boolean }) {
   );
 }
 
-/** 已连接的键盘。只有一把、也没藏过东西时不出现，免得给只有一把键盘的人添一行没用的东西。 */
+/**
+ * 已连接的键盘。只有一把时也显示：以前只有一把就整个藏起来，
+ * 结果用户以为设备列表根本没做，也看不出 tally 现在控制的是哪一把。
+ */
 function DeviceList({
   devices,
   viewing,
@@ -331,7 +334,7 @@ function DeviceList({
   const [busy, setBusy] = useState(false);
   const shown = devices.filter((d) => !d.hidden);
   const hidden = devices.filter((d) => d.hidden);
-  if (shown.length < 2 && hidden.length === 0) return null;
+  if (devices.length === 0) return null;
   const run = async (fn: () => Promise<void>) => {
     setBusy(true);
     try {
@@ -354,6 +357,9 @@ function DeviceList({
   const label = (d: KeyboardDevice) => d.name || `未命名设备 ${d.id}`;
   return (
     <section aria-label="已连接的键盘" className="grid gap-2">
+      <h2 className="text-sm font-semibold">
+        设备 <span className="font-normal text-dim">· 插着 {shown.length} 把</span>
+      </h2>
       <ul className="flex flex-wrap gap-2">
         {shown.map((d) => {
           const on = d.id === viewing;
@@ -412,9 +418,11 @@ function DeviceList({
           ))}
         </p>
       )}
-      <p className="text-xs text-dim">
-        鼠标接收器有时也会被当成键盘列出来，点 × 藏掉就行。
-      </p>
+      {shown.some((d) => !d.held) && (
+        <p className="text-xs text-dim">
+          鼠标接收器有时也会被当成键盘列出来，点 × 藏掉就行。
+        </p>
+      )}
     </section>
   );
 }

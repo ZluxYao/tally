@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, type Diag, type LooksBody, type LooksDoc } from "./api";
+import {
+  api,
+  type Diag,
+  type KeyboardList,
+  type LooksBody,
+  type LooksDoc,
+} from "./api";
+import { DeviceSwitch } from "./DeviceSwitch";
 import { Effects } from "./Effects";
 import { Events } from "./Events";
 import { Keyboard } from "./Keyboard";
@@ -21,6 +28,9 @@ export function App() {
   const [page, setPage] = useState<Page>("keyboard");
   const [diag, diagError] = usePoll<Diag>(api.diag, 1000);
   const [doc, setDoc] = useState<LooksDoc | null>(null);
+  // 侧栏顶上的设备选择要知道插着哪些、在看哪把；插拔要能跟上，所以轮询
+  const [kbs, , setKbs] = usePoll<KeyboardList>(api.keyboards, 3000);
+  const viewing = kbs?.viewing ?? "";
   const [notice, setNotice] = useState("");
 
   useEffect(() => {
@@ -72,6 +82,11 @@ export function App() {
           <span className="tally-dot size-2.5 rounded-full" aria-hidden />
           tally
         </span>
+        <DeviceSwitch
+          list={kbs}
+          onChanged={() => api.keyboards().then(setKbs, () => {})}
+          onError={setNotice}
+        />
         {PAGES.map((p) => (
           <button
             key={p.id}
@@ -100,10 +115,17 @@ export function App() {
           </p>
         )}
         {page === "keyboard" && (
-          <Keyboard diag={diag} diagError={diagError} onNotice={setNotice} />
+          <Keyboard
+            key={viewing}
+            diag={diag}
+            diagError={diagError}
+            onNotice={setNotice}
+          />
         )}
         {page === "effects" && (
           <Effects
+            // 灯效页按在看的那把键盘决定显示哪几个库，换了一把要重新取
+            key={viewing}
             doc={doc}
             notice={notice}
             onSave={saveLooks}

@@ -156,6 +156,30 @@ export function Effects({ doc, notice, onSave, onError }: Props) {
         </p>
       )}
 
+      {cur === "scenes" && (
+        <label className="mt-4 flex flex-wrap items-center gap-3 rounded-2xl bg-plate p-4 text-sm">
+          <span className="font-semibold">默认场景</span>
+          <select
+            className={SELECT}
+            aria-label="默认场景"
+            value={doc.idle ?? ""}
+            onChange={(e) => save({ idle: e.target.value })}
+          >
+            <option value="">不设置</option>
+            {doc.scenes.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+          </select>
+          <span className="text-dim">
+            {doc.idle
+              ? "什么都没触发时显示这个场景。"
+              : "什么都没触发时点阵屏熄灭，按键背光用键盘自带的灯效（比如你在键盘上设的单点亮）。"}
+          </span>
+        </label>
+      )}
+
       <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
         {cur === "matrix" &&
           (() => {
@@ -309,13 +333,14 @@ export function Effects({ doc, notice, onSave, onError }: Props) {
                     );
                   }}
                   sub={(s) =>
+                    (doc.idle === s.id ? "默认 · " : "") +
                     [
                       hasMatrix &&
                         (doc.matrix.find((m) => m.id === s.matrix)?.name ??
-                          "点阵不显示"),
+                          "点阵熄灭"),
                       hasKeys &&
                         (doc.keys.find((k) => k.id === s.keys)?.name ??
-                          "背光不显示"),
+                          "背光用键盘自带"),
                     ]
                       .filter(Boolean)
                       .join(" + ")
@@ -377,7 +402,7 @@ export function Effects({ doc, notice, onSave, onError }: Props) {
                                 })
                               }
                             >
-                              <option value="">不显示</option>
+                              <option value="">熄灭</option>
                               {doc.matrix.map((m) => (
                                 <option key={m.id} value={m.id}>
                                   {m.name}
@@ -402,7 +427,7 @@ export function Effects({ doc, notice, onSave, onError }: Props) {
                                 })
                               }
                             >
-                              <option value="">不显示</option>
+                              <option value="">键盘自带的灯效</option>
                               {doc.keys.map((k) => (
                                 <option key={k.id} value={k.id}>
                                   {k.name}

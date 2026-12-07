@@ -161,7 +161,7 @@ export function Events({ doc, notice, onSave }: Props) {
       <section className="mt-8 rounded-2xl bg-plate p-4">
         <h3 className="font-semibold">默认场景</h3>
         <p className="mt-1 text-sm text-dim">
-          什么都没触发时（比如空闲）键盘显示什么。选「不显示」时点阵屏是黑的，按键背光交还给键盘自己的灯效。
+          什么都没触发时（比如空闲）键盘显示什么。选「不设置」时点阵屏熄灭，按键背光用键盘自带的灯效（比如键盘上设的单点亮）。灯效页的场景列表上面也能改。
         </p>
         <select
           className={`${SELECT} mt-3 text-sm`}
@@ -169,7 +169,7 @@ export function Events({ doc, notice, onSave }: Props) {
           value={doc.idle ?? ""}
           onChange={(v) => all({ idle: v.target.value })}
         >
-          <option value="">不显示</option>
+          <option value="">不设置</option>
           {doc.scenes.map((s) => (
             <option key={s.id} value={s.id}>
               {s.name}
