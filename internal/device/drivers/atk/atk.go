@@ -1,4 +1,4 @@
-// Package atk 是 ATK GEAR 系列键盘点阵屏的驱动。
+// Package atk 是 ATK GEAR 系列键盘的驱动：点阵屏和逐键背光。
 //
 // 走的是厂商私有命令集（Tier 2），不是 QMK 通用 raw HID：虽然挂在同一个
 // usage page 0xFF60 / usage 0x61 上，报文格式却是 ATK 自己的一套。
@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ZluxYao/tally/internal/core"
 	"github.com/ZluxYao/tally/internal/device"
 	"github.com/ZluxYao/tally/internal/device/hid"
 )
@@ -53,6 +54,9 @@ const (
 	cmdWriteConfig = 21
 	cmdWriteFrame  = 59
 	cmdEndSync     = 61
+
+	cmdWriteBacklight = 46 // 推一帧逐键背光
+	cmdEndBacklight   = 47 // 结束背光同步，键盘自己的灯效回来
 )
 
 // 配置区共 64 字节，一条报文塞不下，要分三段读写。段的切分沿用前身项目的做法，
@@ -87,7 +91,19 @@ const (
 	frameChunk = 24
 )
 
-// Keyboard 是一把 ATK 键盘的点阵屏，实现 device.Sink。
+// 背光一帧：每颗灯 RGB565 小端两字节，84 颗灯后面还跟一个不用的槽位，共 170 字节。
+// 多出来的那个槽位是照着真机上点亮过的长度发的；只发 168 字节设备认不认没试过。
+//
+// 84 是 YOGO 75 的灯数。这个驱动认得的两个 PID 都是它，
+// 以后接别的 ATK 型号时灯数要跟着型号走，不能还写死在这里。
+const (
+	ledCount       = 84
+	backlightBytes = (ledCount + 1) * 2
+	// backlightChunk 是一条报文能带的背光数据：报文去掉头。
+	backlightChunk = reportBytes - headerBytes
+)
+
+// Keyboard 是一把 ATK 键盘，实现 device.Sink。
 type Keyboard struct {
 	info       hid.Info
 	vault      device.Vault
@@ -100,10 +116,14 @@ type Keyboard struct {
 	dev     *hid.Device
 	seq     uint16
 	retakes int
+	// backlight 是最后推上去的那帧背光（已编码），nil 表示背光现在归键盘自己管。
+	// Verify 靠它重推，Close 靠它知道要不要把背光交还。
+	backlight []byte
 }
 
 var (
 	_ device.Sink      = (*Keyboard)(nil)
+	_ device.Releaser  = (*Keyboard)(nil)
 	_ device.Dimmable  = (*Keyboard)(nil)
 	_ device.USBDevice = (*Keyboard)(nil)
 )
@@ -130,14 +150,18 @@ func (k *Keyboard) ID() string {
 	return fmt.Sprintf("atk-%04x-%s", k.info.ProductID, serial)
 }
 
-// surfaceMatrix 是点阵屏这个面的 id。
-const surfaceMatrix = "matrix"
+// 面的 id。
+const (
+	surfaceMatrix = "matrix"
+	surfaceKeys   = "keys"
+)
 
 // Surfaces 返回设备上的面。
 //
-// 只报点阵屏一个面。YOGO 有逐键背光，但背光同步命令还没在真机上验证过，
-// 报出来界面就会显示「背光在亮」而键盘上什么都没有，见 ADR 0004。
+// 点阵屏和逐键背光两个面。背光面不带灯的坐标（Keys 为空）：哪颗灯在哪个键下面
+// 写在键盘文件里，由上层填进来——驱动只认灯号，不认配列。
 func (k *Keyboard) Surfaces() []device.Surface {
+	wireless := k.info.ProductID == pidWireless
 	return []device.Surface{{
 		ID:   surfaceMatrix,
 		Kind: device.SurfaceMatrix,
@@ -149,7 +173,19 @@ func (k *Keyboard) Surfaces() []device.Surface {
 			Text:   false,
 			// 15fps 是真机上验证过能稳定跑的帧率；更高没测过，不是测出来的上限
 			MaxFPS:   15,
-			Wireless: k.info.ProductID == pidWireless,
+			Wireless: wireless,
+		},
+	}, {
+		ID:   surfaceKeys,
+		Kind: device.SurfaceKeys,
+		Caps: device.Caps{
+			Width:  ledCount,
+			Height: 1,
+			Color:  device.ColorRGB,
+			PerKey: true,
+			// 背光一帧在接收器上要 8 条报文，加上点阵的 5 条；15fps 是两个面一起跑的节拍
+			MaxFPS:   15,
+			Wireless: wireless,
 		},
 	}}
 }
@@ -213,10 +249,13 @@ func (k *Keyboard) takeOver(cfg []byte) error {
 	return k.writeConfig(cfg)
 }
 
-// Show 往点阵屏上推一帧。
+// Show 往点阵屏或背光上推一帧。
 func (k *Keyboard) Show(ctx context.Context, surfaceID string, f device.Frame) error {
+	if surfaceID == surfaceKeys {
+		return k.showKeys(f)
+	}
 	if surfaceID != surfaceMatrix {
-		return fmt.Errorf("没有叫 %q 的面，这个驱动只有 %q", surfaceID, surfaceMatrix)
+		return fmt.Errorf("没有叫 %q 的面，这个驱动只有 %q 和 %q", surfaceID, surfaceMatrix, surfaceKeys)
 	}
 	if f.W != width || f.H != height || len(f.Pix) != width*height {
 		return fmt.Errorf("帧尺寸不对: 期望 %dx%d 共 %d 格，实际 %dx%d 共 %d 格",
@@ -248,6 +287,84 @@ func (k *Keyboard) Show(ctx context.Context, surfaceID string, f device.Frame) e
 	return nil
 }
 
+// encodeBacklight 把一帧背光编码成设备要的字节：每颗灯 RGB565 小端。
+func encodeBacklight(pix []core.RGB) []byte {
+	buf := make([]byte, backlightBytes)
+	for i, c := range pix {
+		v := uint16(c.R>>3)<<11 | uint16(c.G>>2)<<5 | uint16(c.B>>3)
+		binary.LittleEndian.PutUint16(buf[i*2:], v)
+	}
+	return buf
+}
+
+// showKeys 往逐键背光上推一帧，像素下标就是灯号。
+func (k *Keyboard) showKeys(f device.Frame) error {
+	if f.W != ledCount || f.H != 1 || len(f.Pix) != ledCount {
+		return fmt.Errorf("背光帧尺寸不对: 期望 %d 颗灯，实际 %dx%d 共 %d 格", ledCount, f.W, f.H, len(f.Pix))
+	}
+	buf := encodeBacklight(f.Pix)
+
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.dev == nil {
+		return errors.New("键盘还没打开")
+	}
+	if err := k.pushBacklight(buf, false); err != nil {
+		return err
+	}
+	k.backlight = buf
+	return nil
+}
+
+// pushBacklight 把编码好的一帧背光分包发出去。调用方须持锁。
+//
+// 和点阵一样平时不等应答（理由见 Show）。ack 为真时等第一包的应答：
+// 那是 Verify 用来确认「键盘还收背光命令」的，一帧等一包就够了。
+func (k *Keyboard) pushBacklight(buf []byte, ack bool) error {
+	for off := 0; off < len(buf); off += backlightChunk {
+		// 和点阵不同，最后一包按实际长度（2 字节）发：真机上就是这么点亮的
+		part := buf[off:min(off+backlightChunk, len(buf))]
+		if _, err := k.command(cmdWriteBacklight, uint16(off), part, byte(len(part)), ack && off == 0); err != nil {
+			return fmt.Errorf("推背光失败（偏移 %d）: %w", off, err)
+		}
+	}
+	return nil
+}
+
+// Release 实现 device.Releaser：把背光交还给键盘，它自己的灯效随即回来。
+//
+// 没东西要显示时必须走这里而不是推一帧全黑：背光是用户自己在键盘上设好的，
+// tally 一启动就把它关成黑的、agent 干活时才亮一下，等于抢了用户的灯。
+// 点阵屏不交还：它已经被切到外部帧模式，不推就是黑的，本来就该是黑的。
+func (k *Keyboard) Release(ctx context.Context, surfaceID string) error {
+	if surfaceID != surfaceKeys {
+		return fmt.Errorf("面 %q 不能交还，只有 %q 可以", surfaceID, surfaceKeys)
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.dev == nil {
+		return errors.New("键盘还没打开")
+	}
+	return k.endBacklight()
+}
+
+// endBacklight 结束背光同步，被拒时补一次握手再发。调用方须持锁。
+func (k *Keyboard) endBacklight() error {
+	_, err := k.command(cmdEndBacklight, 0, nil, 0, true)
+	if errors.Is(err, errRejected) {
+		if _, err := k.command(cmdHandshake, 0, nil, 0, true); err != nil {
+			return fmt.Errorf("键盘握手已失效，重新握手失败: %w", err)
+		}
+		k.retakes++
+		_, err = k.command(cmdEndBacklight, 0, nil, 0, true)
+	}
+	if err != nil {
+		return fmt.Errorf("交还背光失败: %w", err)
+	}
+	k.backlight = nil
+	return nil
+}
+
 // Verify 核对设备是否还在外部帧模式，掉出去了就抢回来。
 //
 // 这个方法不是点缀。设备自己退出模式 6 之后（睡醒重载配置、厂商软件插一手都有可能），
@@ -264,13 +381,27 @@ func (k *Keyboard) Verify(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("核对键盘状态失败: %w", err)
 	}
-	if cfg[offsetMode] == modeExternal && cfg[offsetBrightness] == k.brightness {
+	if cfg[offsetMode] != modeExternal || cfg[offsetBrightness] != k.brightness {
+		k.retakes++
+		if err := k.takeOver(cfg); err != nil {
+			return fmt.Errorf("重新接管键盘失败: %w", err)
+		}
+	}
+	return k.verifyBacklight()
+}
+
+// verifyBacklight 核对背光。调用方须持锁，且刚读过配置（握手是新鲜的）。
+//
+// 背光同步在配置区里不留任何痕迹（真机上同步前、中、后 64 字节一模一样），
+// 没有「模式字节」可读，所以没法像点阵那样问设备「你还在同步吗」。
+// 能做的只有两件：把最后一帧整帧重推一遍（键盘要是自己退出了同步，这就又进去了），
+// 并等其中一包的应答，确认它确实还在收背光命令而不是一路拒绝。
+func (k *Keyboard) verifyBacklight() error {
+	if k.backlight == nil {
 		return nil
 	}
-
-	k.retakes++
-	if err := k.takeOver(cfg); err != nil {
-		return fmt.Errorf("重新接管键盘失败: %w", err)
+	if err := k.pushBacklight(k.backlight, true); err != nil {
+		return fmt.Errorf("核对背光失败: %w", err)
 	}
 	return nil
 }
@@ -284,6 +415,13 @@ func (k *Keyboard) Close(ctx context.Context, restore bool) error {
 	}
 
 	var errs []error
+	// 背光不管 restore 是真是假都要交还：它不是配置，不交还的话键盘的背光
+	// 就定在我们推的最后一帧上，直到重新插拔
+	if k.backlight != nil {
+		if err := k.endBacklight(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if restore {
 		if err := k.restore(); err != nil {
 			errs = append(errs, err)

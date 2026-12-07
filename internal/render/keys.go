@@ -229,6 +229,24 @@ func RenderSurface(look core.Look, s device.Surface, elapsed time.Duration) devi
 	return RenderKeys(look.Keys, s.Keys, elapsed)
 }
 
+// Idle 报告这个面在这个 Look 下是不是「没东西要显示」。
+//
+// 只有逐键背光会是：它可以交还给键盘自己的灯效（见 device.Releaser）。
+// 点阵屏永远不算——没东西显示时它就该是黑的。
+// 闪烁灭掉的那半秒不算空闲：那是画面的一部分，交还的话键盘的灯效会在里面一闪一闪。
+func Idle(look core.Look, s device.Surface) bool {
+	if s.Kind != device.SurfaceKeys {
+		return false
+	}
+	switch look.Keys.Kind {
+	case core.IntentOff, "":
+		return true
+	case core.IntentFollow:
+		return look.Matrix.Kind == core.IntentOff || look.Matrix.Kind == ""
+	}
+	return false
+}
+
 // LookLoop 返回一个 Look 的预览多久重复一遍，静止画面返回 0。
 // 两个面周期不同时取长的那个：短的在里面多转几圈，长的不会被截断。
 func LookLoop(look core.Look) time.Duration {

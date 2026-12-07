@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // 内置键盘文件编进二进制：桌面版和 tallyd 都是单文件分发，不能指望旁边有个 profiles 目录。
@@ -21,6 +22,8 @@ var builtinFS embed.FS
 
 // Library 是一组键盘文件：内置的加上用户配置目录里的。
 type Library struct {
+	// mu 护着 profiles：校准灯位会在运行中换掉一份键盘文件，而渲染循环每一帧都在读。
+	mu       sync.RWMutex
 	profiles []Profile
 	warnings []string
 }
@@ -61,6 +64,12 @@ func Load(userDir string) (*Library, error) {
 	for _, p := range byID {
 		l.profiles = append(l.profiles, p)
 	}
+	l.sort()
+	return l, nil
+}
+
+// sort 把键盘文件排成 List 承诺的顺序。调用方须持写锁，或者库还没交出去。
+func (l *Library) sort() {
 	sort.Slice(l.profiles, func(i, j int) bool {
 		a, b := l.profiles[i], l.profiles[j]
 		if (a.Kind == KindDevice) != (b.Kind == KindDevice) {
@@ -71,7 +80,25 @@ func Load(userDir string) (*Library, error) {
 		}
 		return a.ID < b.ID
 	})
-	return l, nil
+}
+
+// Put 把一份键盘文件放进库里，同 id 的换掉。只改内存，落盘是 Save 的事。
+func (l *Library) Put(p Profile) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := range l.profiles {
+		if l.profiles[i].ID == p.ID {
+			l.profiles[i] = p
+			l.sort()
+			return nil
+		}
+	}
+	l.profiles = append(l.profiles, p)
+	l.sort()
+	return nil
 }
 
 func (l *Library) loadUser(dir string, byID map[string]Profile) {
@@ -110,10 +137,16 @@ func (l *Library) loadUser(dir string, byID map[string]Profile) {
 func (l *Library) Warnings() []string { return append([]string(nil), l.warnings...) }
 
 // List 返回全部键盘文件：具体键盘在前，模板在后，各自按名字排序。
-func (l *Library) List() []Profile { return append([]Profile(nil), l.profiles...) }
+func (l *Library) List() []Profile {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return append([]Profile(nil), l.profiles...)
+}
 
 // Get 按 id 取一份键盘文件。
 func (l *Library) Get(id string) (Profile, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	for _, p := range l.profiles {
 		if p.ID == id {
 			return p, true
@@ -124,6 +157,8 @@ func (l *Library) Get(id string) (Profile, bool) {
 
 // Match 按 VID / PID 找适配过的键盘。只看 device 类的文件，模板没有匹配条件。
 func (l *Library) Match(vid, pid uint16) (Profile, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	for _, p := range l.profiles {
 		if p.Kind != KindDevice {
 			continue

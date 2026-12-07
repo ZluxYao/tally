@@ -21,6 +21,15 @@ type fakeKeyboard struct {
 	viewing  string
 	// previewed 记下最近一次被要求预览的 Look
 	previewed core.Look
+	// lit 是最近一次被要求点亮的灯号，saved 是最近一次存下的键盘文件
+	lit   int
+	saved *layout.Profile
+}
+
+func (f *fakeKeyboard) LightLED(led int) (int, error) { f.lit = led; return 84, nil }
+func (f *fakeKeyboard) SaveProfile(p layout.Profile) error {
+	f.saved = &p
+	return f.lib.Put(p)
 }
 
 func (f *fakeKeyboard) Ports() []KeyboardPort { return append([]KeyboardPort(nil), f.ports...) }
@@ -256,5 +265,59 @@ func TestKeyboardWithProfile(t *testing.T) {
 	}
 	if one.Profile.ID != "test-tpl" || one.Tier != TierPreview {
 		t.Fatalf("没设备时应该用手选的、preview: %s", rec.Body)
+	}
+}
+
+func TestCalibrate(t *testing.T) {
+	kb := &fakeKeyboard{lib: testLibrary(t, yogo(), tkl()), lit: -2}
+	h := New(Options{Aggregator: core.NewAggregator(), Token: testToken, Keyboard: kb}).Handler()
+	bearer := "Bearer " + testToken
+
+	// 没接管键盘时两个入口都不该动设备
+	if rec := do(t, h, "POST", "/v1/keyboard/calibrate", bearer, `{"led":3}`); rec.Code != 409 || kb.lit != -2 {
+		t.Fatalf("没接管时应该 409，得到 %d，lit=%d", rec.Code, kb.lit)
+	}
+	if rec := do(t, h, "PUT", "/v1/keyboard/leds", bearer, `{"leds":{"esc":1}}`); rec.Code != 409 {
+		t.Fatalf("没接管时应该 409，得到 %d", rec.Code)
+	}
+
+	kb.dev = KeyboardDevice{Connected: true, USB: true, VID: 0xfff1, PID: 0x0001, Live: []string{"matrix", "keys"}}
+	if rec := do(t, h, "POST", "/v1/keyboard/calibrate", bearer, `{"led":3}`); rec.Code != 200 || kb.lit != 3 {
+		t.Fatalf("得到 %d：%s，lit=%d", rec.Code, rec.Body.String(), kb.lit)
+	}
+	if rec := do(t, h, "POST", "/v1/keyboard/calibrate", bearer, `{"led":null}`); rec.Code != 200 || kb.lit != -1 {
+		t.Fatalf("null 应该结束校准，得到 %d，lit=%d", rec.Code, kb.lit)
+	}
+	for _, bad := range []string{`{"led":-1}`, `{`} {
+		if rec := do(t, h, "POST", "/v1/keyboard/calibrate", bearer, bad); rec.Code != 400 {
+			t.Errorf("%s 应该 400，得到 %d", bad, rec.Code)
+		}
+	}
+
+	// 两颗灯对调，存下来之后立刻从 /v1/keyboard 读得到
+	rec := do(t, h, "PUT", "/v1/keyboard/leds", bearer, `{"leds":{"esc":1,"f1":0}}`)
+	if rec.Code != 200 || kb.saved == nil {
+		t.Fatalf("得到 %d：%s", rec.Code, rec.Body.String())
+	}
+	got, _ := kb.lib.Get("test-board")
+	if !got.LEDVerified || *got.Keys[0].LED != 1 || *got.Keys[1].LED != 0 {
+		t.Fatalf("灯号没换上或者没标成核对过：%+v", got)
+	}
+	// 没出现的键记成没有灯
+	if rec := do(t, h, "PUT", "/v1/keyboard/leds", bearer, `{"leds":{"esc":0}}`); rec.Code != 200 {
+		t.Fatalf("得到 %d：%s", rec.Code, rec.Body.String())
+	}
+	if got, _ := kb.lib.Get("test-board"); got.Keys[1].LED != nil {
+		t.Fatal("没出现的键应该没有灯")
+	}
+	for name, bad := range map[string]string{
+		"两个键同一颗灯": `{"leds":{"esc":0,"f1":0}}`,
+		"灯号超出范围":  `{"leds":{"esc":2}}`,
+		"不存在的键":   `{"leds":{"nope":0}}`,
+		"没带 leds": `{}`,
+	} {
+		if rec := do(t, h, "PUT", "/v1/keyboard/leds", bearer, bad); rec.Code != 400 {
+			t.Errorf("%s：应该 400，得到 %d", name, rec.Code)
+		}
 	}
 }

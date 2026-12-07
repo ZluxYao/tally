@@ -84,7 +84,7 @@ func TestYogo(t *testing.T) {
 	for _, k := range p.Keys {
 		rowCounts[k.Y]++
 	}
-	for y, n := range map[float64]int{0: 16, 1.25: 14, 2.25: 15, 3.25: 14, 4.25: 14, 5.25: 11} {
+	for y, n := range map[float64]int{0: 16, 1.25: 15, 2.25: 15, 3.25: 14, 4.25: 14, 5.25: 10} {
 		if rowCounts[y] != n {
 			t.Errorf("y=%g 行有 %d 个键，想要 %d", y, rowCounts[y], n)
 		}

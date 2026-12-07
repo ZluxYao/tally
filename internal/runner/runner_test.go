@@ -88,3 +88,77 @@ func TestStepPushesEverySurface(t *testing.T) {
 		t.Fatalf("device_size 应该报第一个面：%v", d["device_size"])
 	}
 }
+
+// handBack 是能把背光交还给设备的 sink，记下交还了几次。
+type handBack struct {
+	twoFaceSink
+	released int
+	last     []core.RGB
+}
+
+func (s *handBack) Show(ctx context.Context, id string, f device.Frame) error {
+	if id == "keys" {
+		s.last = f.Pix
+	}
+	return s.twoFaceSink.Show(ctx, id, f)
+}
+func (s *handBack) Release(context.Context, string) error { s.released++; return nil }
+
+// 空闲时背光交还给键盘自己（只交还一次），而不是推一帧全黑把用户的背光关掉；
+// 点阵屏照常推黑帧。有东西要显示时重新接管。
+func TestIdleBacklightIsReleased(t *testing.T) {
+	agg := core.NewAggregator()
+	sink := &handBack{twoFaceSink: twoFaceSink{shown: map[string]int{}, sizes: map[string]int{}}}
+	r := New(agg, sink, Options{})
+	now := time.Now()
+	for i := 0; i < 3; i++ {
+		r.step(context.Background(), now.Add(time.Duration(i)*time.Second))
+	}
+	if sink.released != 1 || sink.shown["keys"] != 0 || sink.shown["matrix"] != 1 {
+		t.Fatalf("空闲时背光该交还一次、不推帧：released=%d shown=%v", sink.released, sink.shown)
+	}
+	agg.Put(core.Event{Source: "ci", Kind: core.KindFailed, At: now, TTL: time.Minute})
+	r.step(context.Background(), now.Add(4*time.Second))
+	if sink.shown["keys"] != 1 {
+		t.Fatalf("有状态时应该重新推背光：%v", sink.shown)
+	}
+	r.verify(context.Background())
+	if sink.released != 1 {
+		t.Fatalf("核对之后不该重发交还，released=%d", sink.released)
+	}
+}
+
+// 校准时钉住的画面盖过规则，到点自己恢复。
+func TestHoldOverridesRules(t *testing.T) {
+	sink := &handBack{twoFaceSink: twoFaceSink{shown: map[string]int{}, sizes: map[string]int{}}}
+	r := New(core.NewAggregator(), sink, Options{})
+	now := time.Now()
+	white := core.RGB{R: 255, G: 255, B: 255}
+	if err := r.Hold("keys", []core.RGB{{}, white, {}}, now.Add(10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if r.Hold("keys", []core.RGB{white}, now) == nil || r.Hold("nope", nil, now) == nil {
+		t.Fatal("尺寸不对或者面不存在应该报错")
+	}
+	r.step(context.Background(), now)
+	if sink.released != 0 || len(sink.last) != 3 || sink.last[1] != white || sink.last[0] != (core.RGB{}) {
+		t.Fatalf("钉住期间应该只亮那一颗：released=%d last=%v", sink.released, sink.last)
+	}
+	r.step(context.Background(), now.Add(11*time.Second))
+	if sink.released != 1 {
+		t.Fatalf("到点之后应该回到规则（空闲就交还），released=%d", sink.released)
+	}
+}
+
+// Place 给驱动没带坐标的背光面补上位置。
+func TestPlaceFillsKeyPositions(t *testing.T) {
+	agg := core.NewAggregator()
+	agg.Put(core.Event{Source: "ci", Kind: core.KindDone, At: time.Now(), TTL: time.Minute})
+	sink := &handBack{twoFaceSink: twoFaceSink{shown: map[string]int{}, sizes: map[string]int{}}}
+	called := 0
+	r := New(agg, sink, Options{Place: func(sf device.Surface) device.Surface { called++; return sf }})
+	r.step(context.Background(), time.Now())
+	if called != 2 {
+		t.Fatalf("每个面每一帧都该问一次 Place，问了 %d 次", called)
+	}
+}

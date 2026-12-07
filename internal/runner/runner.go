@@ -52,6 +52,10 @@ type Options struct {
 	FPS int
 	// VerifyEvery 为 0 时用 5 秒。
 	VerifyEvery time.Duration
+	// Place 给驱动报的面补上只有上层知道的东西，目前就是逐键背光每颗灯的坐标
+	// （写在键盘文件里，驱动不认配列）。每一帧都问一次：用户校准完灯号立刻生效。
+	// 为 nil 时原样用驱动报的面。
+	Place func(device.Surface) device.Surface
 }
 
 // Stats 是渲染循环的运行计数，给诊断端点用。
@@ -91,8 +95,18 @@ type Runner struct {
 	last [][]core.RGB
 	// lit 是每个面最后一帧点亮了多少格，加起来就是 Stats.LastLit。
 	lit []int
+	// released 标记哪些面已经交还给设备自己了，免得空闲时每一轮都发一遍交还。
+	released []bool
 	// fails 是连续失败次数，任何一次成功的推帧或核对都会清零。
 	fails int
+	// hold 是「这个面先别管规则，就显示这些像素」，校准灯号用，见 Hold。
+	hold map[string]held
+}
+
+// held 是一个面上被钉住的画面。
+type held struct {
+	pix   []core.RGB
+	until time.Time
 }
 
 // New 建一条渲染循环。
@@ -124,7 +138,34 @@ func New(agg *core.Aggregator, sink device.Sink, opt Options) *Runner {
 		stats:    Stats{StartedAt: time.Now()},
 		last:     make([][]core.RGB, len(surfaces)),
 		lit:      make([]int, len(surfaces)),
+		released: make([]bool, len(surfaces)),
+		hold:     map[string]held{},
 	}
+}
+
+// Hold 让某个面在 until 之前只显示 pix，不管规则算出来是什么；pix 为 nil 表示取消。
+//
+// 这是给校准灯号用的口子：校准要「只点亮第 N 颗灯」，而意图是按物理位置画的，
+// 说不出「第 N 颗」。它故意只能按面 id 钉像素、带过期时间：界面关了没人取消，
+// 到点自己恢复，不会把键盘留在一颗白灯上。pix 长度不对时返回错误。
+func (r *Runner) Hold(surfaceID string, pix []core.RGB, until time.Time) error {
+	for _, sf := range r.surfaces {
+		if sf.ID != surfaceID {
+			continue
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if pix == nil {
+			delete(r.hold, surfaceID)
+			return nil
+		}
+		if len(pix) != sf.Caps.Width*sf.Caps.Height {
+			return fmt.Errorf("面 %s 有 %d 格，给了 %d 格", surfaceID, sf.Caps.Width*sf.Caps.Height, len(pix))
+		}
+		r.hold[surfaceID] = held{pix: slices.Clone(pix), until: until}
+		return nil
+	}
+	return fmt.Errorf("设备上没有叫 %q 的面", surfaceID)
 }
 
 // Run 跑渲染循环，直到 ctx 被取消或设备连续失败。
@@ -202,10 +243,67 @@ func (r *Runner) step(ctx context.Context, now time.Time) {
 	r.mu.Lock()
 	r.stats.Ticks++
 	r.stats.LastKind = agg.Kind
+	for id, h := range r.hold {
+		if !now.Before(h.until) {
+			delete(r.hold, id)
+		}
+	}
+	holds := make(map[string][]core.RGB, len(r.hold))
+	for id, h := range r.hold {
+		holds[id] = h.pix
+	}
 	r.mu.Unlock()
 
+	rel, canRelease := r.sink.(device.Releaser)
 	for i, sf := range r.surfaces {
+		if r.opt.Place != nil {
+			sf = r.opt.Place(sf)
+		}
+		if pix, ok := holds[sf.ID]; ok {
+			r.push(ctx, i, sf, device.Frame{W: sf.Caps.Width, H: sf.Caps.Height, Pix: pix}, now)
+			continue
+		}
+		if canRelease && render.Idle(look, sf) {
+			r.release(ctx, i, sf, rel)
+			continue
+		}
 		r.push(ctx, i, sf, render.RenderSurface(look, sf, elapsed), now)
+	}
+}
+
+// release 把第 i 个面交还给设备自己，已经交还过就什么都不做。
+//
+// 核对之后不重发：交还不是一帧画面，设备重启了它本来就归设备自己管；
+// 每 5 秒重发一次的话，键盘自己的灯效有可能每 5 秒从头开始一次。
+func (r *Runner) release(ctx context.Context, i int, sf device.Surface, rel device.Releaser) {
+	r.mu.Lock()
+	done := r.released[i]
+	r.mu.Unlock()
+	if done {
+		return
+	}
+	err := rel.Release(ctx, sf.ID)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err != nil {
+		r.stats.PushErrs++
+		r.stats.LastErr = fmt.Sprintf("%s: %v", sf.ID, err)
+		r.fails++
+		return
+	}
+	r.fails = 0
+	r.released[i] = true
+	r.last[i] = nil
+	r.lit[i] = 0
+	r.sumLit()
+}
+
+// sumLit 把各面点亮的格数加成 Stats.LastLit。调用方须持锁。
+func (r *Runner) sumLit() {
+	r.stats.LastLit = 0
+	for _, n := range r.lit {
+		r.stats.LastLit += n
 	}
 }
 
@@ -234,13 +332,11 @@ func (r *Runner) push(ctx context.Context, i int, sf device.Surface, f device.Fr
 		return
 	}
 	r.fails = 0
+	r.released[i] = false
 	r.stats.Pushes++
 	r.stats.LastPushAt = now
 	r.lit[i] = lit(f.Pix)
-	r.stats.LastLit = 0
-	for _, n := range r.lit {
-		r.stats.LastLit += n
-	}
+	r.sumLit()
 }
 
 // Stats 返回当前运行计数的快照。

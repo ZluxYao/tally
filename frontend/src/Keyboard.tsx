@@ -11,6 +11,7 @@ import {
   type SurfaceInfo,
   type Tier,
 } from "./api";
+import { Calibrate } from "./Calibrate";
 import { KeyboardMap } from "./KeyboardMap";
 import { Matrix } from "./Matrix";
 import { usePoll } from "./poll";
@@ -67,6 +68,11 @@ export function Keyboard({ diag, diagError, onNotice }: Props) {
   );
   // 在看的不是 tally 控制着的那把：平面图只是预览，文案不能再说「已连接」
   const other = !!info?.device && !info.device.held;
+  const [calibrating, setCalibrating] = useState(false);
+  // 只有键盘上真的会亮的背光才校准得了
+  const liveKeys = info?.connected
+    ? info.surfaces.find((s) => s.kind === "keys" && s.live)
+    : undefined;
 
   const kind = diag?.state.kind ?? "idle";
   const dev = diag?.device;
@@ -134,7 +140,17 @@ export function Keyboard({ diag, diagError, onNotice }: Props) {
       )}
 
       <figure className="m-0">
-        {info ? (
+        {info && calibrating && liveKeys ? (
+          <Calibrate
+            profile={info.profile}
+            count={liveKeys.count ?? 0}
+            onNotice={onNotice}
+            onDone={(k) => {
+              if (k) setInfo(k);
+              setCalibrating(false);
+            }}
+          />
+        ) : info ? (
           <KeyboardMap profile={info.profile} frame={kbFrame} />
         ) : legacy ? (
           <div className="glass mx-auto max-w-80 rounded-[2rem] p-[7%]">
@@ -150,10 +166,26 @@ export function Keyboard({ diag, diagError, onNotice }: Props) {
           <div className="kb-plate aspect-[3/1] rounded-[1.4rem]" aria-busy />
         )}
         {info &&
-          !info.profile.led_verified &&
+          !calibrating &&
           info.surfaces.some((s) => s.kind === "keys") && (
-            <figcaption className="mt-2 text-xs text-dim">
-              这份键盘文件里的灯位置没在真机上核对过，预览和实物可能对不上。
+            <figcaption className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-dim">
+              {!info.profile.led_verified && (
+                <span>
+                  这份键盘文件里的灯位置没在真机上核对过，
+                  {liveKeys
+                    ? "键盘上的灯效可能串行。"
+                    : "预览和实物可能对不上。"}
+                </span>
+              )}
+              {liveKeys && (
+                <button
+                  type="button"
+                  className="underline hover:text-ink"
+                  onClick={() => setCalibrating(true)}
+                >
+                  {info.profile.led_verified ? "重新校准灯位" : "校准灯位"}
+                </button>
+              )}
             </figcaption>
           )}
       </figure>

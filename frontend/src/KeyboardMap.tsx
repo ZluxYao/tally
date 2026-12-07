@@ -14,12 +14,22 @@ const split = (pix: string | undefined) => pix?.match(/.{6}/g) ?? []
 /** 熄灭（全黑）或帧里没有这颗灯 */
 const dark = (c: string | undefined) => !c || c === '000000'
 
+/** 校准灯位时的点选：键变成能点的，认过的键标出灯号。 */
+export interface Pick {
+  /** 键 id → 已经认给它的灯号 */
+  assigned: Record<string, number>
+  /** 当前这颗灯已经认给了哪个键 */
+  current?: string
+  onPick: (id: string) => void
+}
+
 interface Props {
   profile: Profile
   frame: KeyboardFrame | null
+  pick?: Pick
 }
 
-export function KeyboardMap({ profile, frame }: Props) {
+export function KeyboardMap({ profile, frame, pick }: Props) {
   const modules = profile.modules ?? []
   const { W, H } = useMemo(() => {
     let W = 0
@@ -57,6 +67,39 @@ export function KeyboardMap({ profile, frame }: Props) {
           const color = on ? lift(c!) : ''
           // 键帽上能放几个字：太窄的键（方向键旁的缝、1 键宽放长名字）宁可不写
           const fits = k.label.length <= Math.max(1, Math.floor(k.w * 5))
+          if (pick) {
+            const n = pick.assigned[k.id]
+            const done = n != null
+            const cur = pick.current === k.id
+            return (
+              <div
+                key={k.id}
+                className="absolute"
+                style={{ left: pct(k.x, W), top: pct(k.y, H), width: pct(k.w, W), height: pct(k.h, H), padding: `${u * 0.045}cqw` }}
+              >
+                <button
+                  type="button"
+                  onClick={() => pick.onPick(k.id)}
+                  aria-label={`${k.label || k.id}${done ? `，已认给第 ${n + 1} 颗灯` : '，还没认'}`}
+                  className="keycap h-full w-full cursor-pointer"
+                  style={{
+                    borderRadius: `${u * 0.14}cqw`,
+                    fontSize: `${u * 0.24}cqw`,
+                    padding: `${u * 0.1}cqw ${u * 0.12}cqw`,
+                    ...(done ? { background: '#d1fae5', borderColor: '#059669' } : null),
+                    ...(cur ? { outline: `${u * 0.06}cqw solid #111` } : null),
+                  }}
+                >
+                  {fits && <span className="keycap-label">{k.label}</span>}
+                  {done && (
+                    <span className="absolute right-[8%] bottom-[6%] text-emerald-800" style={{ fontSize: `${u * 0.2}cqw` }}>
+                      {n + 1}
+                    </span>
+                  )}
+                </button>
+              </div>
+            )
+          }
           return (
             <div
               key={k.id}

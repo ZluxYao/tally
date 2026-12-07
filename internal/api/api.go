@@ -190,6 +190,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/keyboard", s.authed(s.handleGetKeyboard))
 	mux.HandleFunc("PUT /v1/keyboard", s.authed(s.handlePutKeyboard))
 	mux.HandleFunc("GET /v1/keyboard/frame", s.authed(s.handleKeyboardFrame))
+	mux.HandleFunc("POST /v1/keyboard/calibrate", s.authed(s.handleCalibrate))
+	mux.HandleFunc("PUT /v1/keyboard/leds", s.authed(s.handlePutLEDs))
 	if s.web != nil {
 		mux.Handle("GET /", s.web)
 	}

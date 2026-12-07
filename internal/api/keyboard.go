@@ -91,6 +91,11 @@ type Keyboard interface {
 	// PreviewLook 把一个 Look 在 Surfaces(p, held) 的每个面上渲染成一段循环，
 	// 返回每一帧（键是面 id）和帧间隔。静止画面只有一帧。
 	PreviewLook(p layout.Profile, held bool, look core.Look) ([]map[string]Picture, time.Duration)
+	// LightLED 在接管着的键盘上只点亮第 led 颗背光灯、其余全灭，校准灯位用；
+	// led 为负表示结束校准。返回背光一共有几颗灯。没人来结束时过一会儿自己恢复。
+	LightLED(led int) (count int, err error)
+	// SaveProfile 把一份键盘文件存进用户的键盘目录并立刻生效，同 id 的内置文件被它盖住。
+	SaveProfile(p layout.Profile) error
 }
 
 // PickProfile 决定当前用哪份键盘文件：设备按 VID / PID 匹配到的 >
@@ -415,4 +420,102 @@ func (s *Server) handleKeyboardFrame(w http.ResponseWriter, r *http.Request) {
 		out[id] = v
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"connected": dev.Connected, "surfaces": out})
+}
+
+// handleCalibrate 是 POST /v1/keyboard/calibrate：校准灯位时在键盘上只点亮一颗灯。
+// 请求体 {"led": 12}，{"led": null} 表示结束校准。
+//
+// 灯号和键的对应关系没法从协议里读出来，只能点亮一颗、让人指出它在哪个键下面。
+func (s *Server) handleCalibrate(w http.ResponseWriter, r *http.Request) {
+	if !s.needKeyboard(w) {
+		return
+	}
+	var req struct {
+		LED *int `json:"led"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (req.LED != nil && *req.LED < 0) {
+		writeError(w, http.StatusBadRequest, `请求体要像 {"led": 12}，结束校准用 {"led": null}。`)
+		return
+	}
+	if _, _, dev, _ := s.currentProfile(); !dev.Connected {
+		writeError(w, http.StatusConflict, "校准要在 tally 正控制着的那把键盘上做，先在列表里选中它。")
+		return
+	}
+	led := -1
+	if req.LED != nil {
+		led = *req.LED
+	}
+	count, err := s.keyboard.LightLED(led)
+	if err != nil {
+		writeError(w, http.StatusConflict, "没能点亮这颗灯："+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"count": count, "led": req.LED})
+}
+
+// handlePutLEDs 是 PUT /v1/keyboard/leds：保存校准结果。
+// 请求体 {"leds": {"esc": 0, "f1": 1}}，键是键盘文件里键的 id，值是灯号；没出现的键记成没有灯。
+func (s *Server) handlePutLEDs(w http.ResponseWriter, r *http.Request) {
+	if !s.needKeyboard(w) {
+		return
+	}
+	var req struct {
+		LEDs map[string]int `json:"leds"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.LEDs == nil {
+		writeError(w, http.StatusBadRequest, `请求体要像 {"leds": {"esc": 0, "f1": 1}}。`)
+		return
+	}
+	p, ok, dev, _ := s.currentProfile()
+	if !ok || !dev.Connected {
+		writeError(w, http.StatusConflict, "校准要在 tally 正控制着的那把键盘上做，先在列表里选中它。")
+		return
+	}
+	// 灯数以设备报的为准：键盘文件里的最大灯号可能正是校准要改掉的东西
+	count := 0
+	for _, si := range s.keyboard.Surfaces(p, true) {
+		if si.Kind == "keys" {
+			count = si.W
+		}
+	}
+	next, err := withLEDs(p, req.LEDs, count)
+	if err == nil {
+		err = next.Validate()
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "校准结果不对："+err.Error())
+		return
+	}
+	if err := s.keyboard.SaveProfile(next); err != nil {
+		writeError(w, http.StatusInternalServerError, "校准结果没保存成功："+err.Error())
+		return
+	}
+	s.writeKeyboard(w)
+}
+
+// withLEDs 返回换上新灯号的键盘文件副本，并标成「在真机上核对过」。
+func withLEDs(p layout.Profile, leds map[string]int, count int) (layout.Profile, error) {
+	keys := make([]layout.Key, len(p.Keys))
+	known := make(map[string]bool, len(p.Keys))
+	for i, k := range p.Keys {
+		known[k.ID] = true
+		k.LED = nil
+		if n, ok := leds[k.ID]; ok {
+			if n < 0 || n >= count {
+				return p, fmt.Errorf("键 %q 的灯号 %d 超出范围，这把键盘有 %d 颗灯", k.ID, n, count)
+			}
+			k.LED = &n
+		}
+		keys[i] = k
+	}
+	for id := range leds {
+		if !known[id] {
+			return p, fmt.Errorf("键盘文件里没有 id 为 %q 的键", id)
+		}
+	}
+	p.Keys = keys
+	p.LEDVerified = true
+	return p, nil
 }

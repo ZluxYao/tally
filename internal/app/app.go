@@ -223,7 +223,7 @@ func drive(ctx context.Context, reg *device.Registry, agg *core.Aggregator, vaul
 		}
 
 		log.Printf("已接管键盘（驱动 %s）", name)
-		r := runner.New(agg, kb, runner.Options{Rules: store})
+		r := runner.New(agg, kb, runner.Options{Rules: store, Place: scr.place})
 		scr.attach(kb, r)
 		if err := r.Run(ctx); err != nil {
 			log.Printf("键盘失联，准备重新接管: %v", err)
@@ -467,7 +467,7 @@ func (s *screen) surfaces(p layout.Profile, held bool) []device.Surface {
 	seen := map[string]bool{}
 	if kb != nil {
 		for _, sf := range kb.Surfaces() {
-			out = append(out, sf)
+			out = append(out, placeKeys(sf, p))
 			seen[sf.ID] = true
 		}
 	}
@@ -494,20 +494,89 @@ func profileSurfaces(p layout.Profile) []device.Surface {
 		})
 	}
 	if n := p.LEDCount(); n > 0 {
-		// 按 led 下标排列；没有键占用的下标留空（W、H 为 0），见 device.KeyPos
-		pos := make([]device.KeyPos, n)
-		for _, k := range p.Keys {
-			if k.LED != nil && *k.LED >= 0 {
-				pos[*k.LED] = device.KeyPos{X: k.X, Y: k.Y, W: max(k.W, 1e-3), H: max(k.H, 1e-3)}
-			}
-		}
-		out = append(out, device.Surface{
+		out = append(out, placeKeys(device.Surface{
 			ID: "keys", Kind: device.SurfaceKeys,
 			Caps: device.Caps{Width: n, Height: 1, Color: device.ColorRGB, PerKey: true, MaxFPS: previewFPS},
-			Keys: pos,
-		})
+		}, p))
 	}
 	return out
+}
+
+// placeKeys 给一个还没有坐标的逐键背光面填上每颗灯的位置，位置来自键盘文件。
+//
+// 驱动只知道「有 84 颗灯」，哪颗在哪个键下面写在键盘文件里。灯数以面报的为准：
+// 键盘文件里超出去的灯号丢掉，没有键占用的下标留空（W、H 为 0），见 device.KeyPos。
+func placeKeys(sf device.Surface, p layout.Profile) device.Surface {
+	if sf.Kind != device.SurfaceKeys || len(sf.Keys) > 0 {
+		return sf
+	}
+	pos := make([]device.KeyPos, sf.Caps.Width)
+	for _, k := range p.Keys {
+		if k.LED != nil && *k.LED >= 0 && *k.LED < len(pos) {
+			pos[*k.LED] = device.KeyPos{X: k.X, Y: k.Y, W: max(k.W, 1e-3), H: max(k.H, 1e-3)}
+		}
+	}
+	sf.Keys = pos
+	return sf
+}
+
+// place 是交给渲染循环的 runner.Options.Place：按接管着的那把键盘的键盘文件摆灯。
+func (s *screen) place(sf device.Surface) device.Surface {
+	if sf.Kind != device.SurfaceKeys {
+		return sf
+	}
+	dev := s.Device()
+	s.mu.Lock()
+	selected := s.cfg.Keyboard
+	if own := s.kbs.Profiles[portID(dev.VID, dev.PID)]; dev.USB && own != "" {
+		selected = own
+	}
+	s.mu.Unlock()
+	p, _ := api.PickProfile(s.lib, dev, selected)
+	return placeKeys(sf, p)
+}
+
+// calibrateHold 是校准时一颗灯最多亮多久。界面每换一颗都会重新点，
+// 这个时间只管「界面关了、没人来结束」的情况。
+const calibrateHold = 2 * time.Minute
+
+// LightLED 实现 api.Keyboard。
+func (s *screen) LightLED(led int) (int, error) {
+	s.mu.Lock()
+	kb, r := s.kb, s.runner
+	s.mu.Unlock()
+	if kb == nil || r == nil {
+		return 0, errors.New("现在没有接管着键盘")
+	}
+	for _, sf := range kb.Surfaces() {
+		if sf.Kind != device.SurfaceKeys {
+			continue
+		}
+		n := sf.Caps.Width
+		if led < 0 {
+			return n, r.Hold(sf.ID, nil, time.Time{})
+		}
+		if led >= n {
+			return n, fmt.Errorf("这把键盘只有 %d 颗灯，灯号从 0 到 %d", n, n-1)
+		}
+		pix := make([]core.RGB, n)
+		pix[led] = core.RGB{R: 0xff, G: 0xff, B: 0xff}
+		return n, r.Hold(sf.ID, pix, time.Now().Add(calibrateHold))
+	}
+	return 0, errors.New("这把键盘没有能逐颗控制的背光")
+}
+
+// SaveProfile 实现 api.Keyboard。先落盘再换进库里，理由和灯效一样：
+// 盘没写成功就不能让键盘先变。
+func (s *screen) SaveProfile(p layout.Profile) error {
+	dir, err := config.Dir()
+	if err != nil {
+		return err
+	}
+	if err := layout.Save(filepath.Join(dir, "keyboards"), p); err != nil {
+		return err
+	}
+	return s.lib.Put(p)
 }
 
 // Surfaces 实现 api.Keyboard。

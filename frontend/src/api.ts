@@ -348,4 +348,10 @@ export const api = {
   hideKeyboard: (id: string, hidden: boolean) =>
     call<KeyboardList>("PUT", `/v1/keyboards/${id}`, { hidden }),
   keyboardFrame: () => call<KeyboardFrame>("GET", "/v1/keyboard/frame"),
+  /** 校准灯位：键盘上只点亮这一颗灯；null 表示结束校准 */
+  calibrate: (led: number | null) =>
+    call<{ count: number }>("POST", "/v1/keyboard/calibrate", { led }),
+  /** 保存校准结果：键 id → 灯号，没出现的键记成没有灯 */
+  saveLEDs: (leds: Record<string, number>) =>
+    call<KeyboardInfo>("PUT", "/v1/keyboard/leds", { leds }),
 };

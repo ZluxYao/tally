@@ -79,6 +79,15 @@ type Dimmable interface {
 	SetBrightness(b uint8) error
 }
 
+// Releaser 是能把某个面交还给设备自己的设备，可选实现。
+//
+// 逐键背光是典型：键盘本来就有自己的灯效，没东西要显示时应该让它回来，
+// 而不是推一帧全黑把用户的背光关掉。没实现的设备，空闲时照常收到全黑帧。
+type Releaser interface {
+	// Release 停止接管这个面，之后再 Show 就是重新接管。可以重复调用。
+	Release(ctx context.Context, surfaceID string) error
+}
+
 // USBDevice 是能报出 USB VID / PID 的设备，可选实现。
 // 键盘文件按它自动匹配，没实现的设备只能靠用户手选键盘文件。
 type USBDevice interface {
