@@ -328,12 +328,12 @@ func (s *screen) caps() (device.Caps, bool) {
 // 这样没连键盘时界面上照样有镜像，而规则和动画只有一份，两边不会画得不一样。
 func (s *screen) Frame(now time.Time) (api.Picture, bool) {
 	caps, connected := s.caps()
-	in, since := s.rules.Resolve(s.agg.Snapshot(now), now)
+	look, since := s.rules.Resolve(s.agg.Snapshot(now), now)
 	var elapsed time.Duration
 	if !since.IsZero() {
 		elapsed = now.Sub(since)
 	}
-	return picture(render.Render(in, caps, elapsed)), connected
+	return picture(render.Render(look.Matrix, caps, elapsed)), connected
 }
 
 // Preview 实现 api.Screen。
@@ -522,14 +522,43 @@ func (s *screen) Surfaces(p layout.Profile, held bool) []api.SurfaceInfo {
 
 // Render 实现 api.Keyboard。和 Frame 一样是按同一套规则现算的。
 func (s *screen) Render(p layout.Profile, held bool, now time.Time) map[string]api.Picture {
-	in, since := s.rules.Resolve(s.agg.Snapshot(now), now)
+	look, since := s.rules.Resolve(s.agg.Snapshot(now), now)
 	var elapsed time.Duration
 	if !since.IsZero() {
 		elapsed = now.Sub(since)
 	}
 	out := map[string]api.Picture{}
 	for _, sf := range s.surfaces(p, held) {
-		out[sf.ID] = picture(render.RenderSurface(in, sf, elapsed))
+		out[sf.ID] = picture(render.RenderSurface(look, sf, elapsed))
 	}
 	return out
+}
+
+// maxPreviewFrames 是整把键盘预览最多给多少帧。彩虹默认 6 秒一圈、用户还能把周期拉到一分钟，
+// 不封顶的话一次预览就是上千帧、每帧八十多颗灯。
+const maxPreviewFrames = 120
+
+// PreviewLook 实现 api.Keyboard：把一个 Look 在这份键盘文件的各个面上渲染成一段循环。
+func (s *screen) PreviewLook(p layout.Profile, held bool, look core.Look) ([]map[string]api.Picture, time.Duration) {
+	sfs := s.surfaces(p, held)
+	interval := time.Second / previewFPS
+	n := 1
+	if loop := render.LookLoop(look); loop > 0 {
+		n = int(loop / interval)
+		if n > maxPreviewFrames {
+			// 帧数封顶，靠拉长帧间隔把整个循环放完，而不是只放开头一段
+			n = maxPreviewFrames
+			interval = loop / maxPreviewFrames
+		}
+		n = max(n, 1)
+	}
+	frames := make([]map[string]api.Picture, 0, n)
+	for i := 0; i < n; i++ {
+		one := make(map[string]api.Picture, len(sfs))
+		for _, sf := range sfs {
+			one[sf.ID] = picture(render.RenderSurface(look, sf, time.Duration(i)*interval))
+		}
+		frames = append(frames, one)
+	}
+	return frames, interval
 }

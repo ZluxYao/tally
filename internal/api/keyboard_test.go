@@ -19,6 +19,8 @@ type fakeKeyboard struct {
 	selected string
 	ports    []KeyboardPort
 	viewing  string
+	// previewed 记下最近一次被要求预览的 Look
+	previewed core.Look
 }
 
 func (f *fakeKeyboard) Ports() []KeyboardPort { return append([]KeyboardPort(nil), f.ports...) }
@@ -63,6 +65,11 @@ func (f *fakeKeyboard) Render(p layout.Profile, _ bool, _ time.Time) map[string]
 		out[si.ID] = Picture{W: si.W, H: si.H, Pix: make([]core.RGB, si.W*si.H)}
 	}
 	return out
+}
+
+func (f *fakeKeyboard) PreviewLook(p layout.Profile, held bool, look core.Look) ([]map[string]Picture, time.Duration) {
+	f.previewed = look
+	return []map[string]Picture{f.Render(p, held, time.Time{}), f.Render(p, held, time.Time{})}, 66 * time.Millisecond
 }
 
 // testLibrary 把几份键盘文件写进临时目录再 Load。id 和 VID / PID 故意不和内置的撞，

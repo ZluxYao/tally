@@ -190,7 +190,7 @@ func (r *Runner) verify(ctx context.Context) {
 // step 渲染并推一帧。
 func (r *Runner) step(ctx context.Context, now time.Time) {
 	agg := r.agg.Snapshot(now)
-	in, since := r.opt.Rules.Resolve(agg, now)
+	look, since := r.opt.Rules.Resolve(agg, now)
 
 	// 动画相位从「这个状态开始的那一刻」算起，而不是从进程启动算起。
 	// 这样状态一变成 done，对号就是从头一笔笔画出来的，不会上来就是半截定格的样子。
@@ -205,7 +205,7 @@ func (r *Runner) step(ctx context.Context, now time.Time) {
 	r.mu.Unlock()
 
 	for i, sf := range r.surfaces {
-		r.push(ctx, i, sf, render.RenderSurface(in, sf, elapsed), now)
+		r.push(ctx, i, sf, render.RenderSurface(look, sf, elapsed), now)
 	}
 }
 

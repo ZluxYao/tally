@@ -27,6 +27,21 @@ const (
 	IntentClaude IntentKind = "claude"
 	// IntentAnim 播放动画库里的一个逐帧动画，是哪一个看 Intent.Anim。
 	IntentAnim IntentKind = "anim"
+
+	// 下面几种只在逐键背光上有意义，见 ADR 0005。画在点阵上时按不显示处理。
+
+	// IntentSweep 是流光：一道光从左扫到右，循环。
+	IntentSweep IntentKind = "sweep"
+	// IntentFill 从左往右铺满，铺完之后缓慢呼吸。
+	IntentFill IntentKind = "fill"
+	// IntentBurst 从中间向两侧炸开，铺完之后缓慢呼吸。
+	IntentBurst IntentKind = "burst"
+	// IntentWave 是明暗波：整板同一个颜色，亮度像波浪一样横向流动。
+	IntentWave IntentKind = "wave"
+	// IntentRainbow 是彩虹：色相横向铺开并流动，不用 Intent.Color。
+	IntentRainbow IntentKind = "rainbow"
+	// IntentFollow 跟随点阵：把点阵那一帧按按键的物理位置铺到键盘上，不用 Intent.Color。
+	IntentFollow IntentKind = "follow"
 )
 
 // PatternGrid 是图案的设计网格边长。
@@ -87,7 +102,17 @@ type RGB struct {
 	R, G, B uint8
 }
 
-// Intent 是规则层的输出、渲染层的输入。
+// Look 是一把键盘此刻的样子：点阵屏上画什么、按键背光上画什么。
+//
+// 规则层输出它，渲染层按面的种类各取一个。两个面分开给而不是共用一个 Intent，
+// 是为了让「点阵转圈、背光彩虹」这种组合成立；想要两边协调就给同一个颜色，
+// 或者让背光用 IntentFollow。
+type Look struct {
+	Matrix Intent
+	Keys   Intent
+}
+
+// Intent 是一个面上要画的东西，规则层的输出、渲染层的输入。
 //
 // 故意不含任何分辨率信息：6x6 点阵、OLED、单颗 RGB 灯拿到的都是同一个 Intent，
 // 各自按自己的能力栅格化。否则第一个接入的设备尺寸会把所有动画锁死。

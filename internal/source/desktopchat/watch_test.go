@@ -19,7 +19,7 @@ func TestUnreadAcrossTwoChats(t *testing.T) {
 		at := now.Add(time.Duration(minutes) * time.Minute)
 		a.update("chatgpt", observation{tasks: tasks, viewed: view, focusKnown: known}, at, agg.Put)
 		snap := agg.Snapshot(at)
-		in := rules.Default().Intent(snap)
+		in := rules.Default().Look(snap).Matrix
 		if snap.Kind != want || snap.Unread != unread || in.Blink != blink {
 			t.Fatalf("第 %d 分钟：状态 %s，未读 %d，闪烁 %t", minutes, snap.Kind, snap.Unread, in.Blink)
 		}
@@ -135,7 +135,7 @@ func TestReadChatWithClaudeStillRunning(t *testing.T) {
 			badges:      map[string]bool{"recent": false, "other": step.badge},
 		}, at, agg.Put)
 		snap := agg.Snapshot(at)
-		intent := rules.Default().Intent(snap)
+		intent := rules.Default().Look(snap).Matrix
 		wantKind := core.IntentSpinner
 		if i >= 2 {
 			// ChatGPT 这边没有在跑的了，只剩 Claude Code：换成 Claude 星芒

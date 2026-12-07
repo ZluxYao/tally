@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/ZluxYao/tally/internal/core"
 	"github.com/ZluxYao/tally/internal/layout"
 )
 
@@ -87,6 +88,9 @@ type Keyboard interface {
 	// Render 返回 now 这一刻 Surfaces(p, held) 里每个面的画面，键是面 id。
 	// keys 面的像素按键盘文件里的 led 下标排列。
 	Render(p layout.Profile, held bool, now time.Time) map[string]Picture
+	// PreviewLook 把一个 Look 在 Surfaces(p, held) 的每个面上渲染成一段循环，
+	// 返回每一帧（键是面 id）和帧间隔。静止画面只有一帧。
+	PreviewLook(p layout.Profile, held bool, look core.Look) ([]map[string]Picture, time.Duration)
 }
 
 // PickProfile 决定当前用哪份键盘文件：设备按 VID / PID 匹配到的 >

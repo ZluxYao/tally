@@ -2,13 +2,17 @@
 //
 // 这一层是 source 和 sink 解耦的另一半：source 说「在忙」，
 // 这里决定「在忙」长什么样。用户想把 busy 改成紫色呼吸，只动这里。
+//
+// 模型见 ADR 0005：三个库（点阵效果、背光效果、场景）加一张有序的事件表。
 package rules
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,82 +29,233 @@ var (
 	colorClaude = core.RGB{R: 0xff, G: 0x60, B: 0x30}
 )
 
-// KindBusyClaude 是「在忙的只有 Claude」，只存在于规则层，source 不会发它。
-//
-// 放在规则层而不是让 source 发一种新事件：「是不是只有 Claude」要看所有来源，
-// 单个 source 回答不了；而且这本质上是「在忙长什么样」的选择，正是这一层的事。
-const KindBusyClaude core.Kind = "busy_claude"
+// kindBusyClaude 是旧规则文件里的「在忙的只有 Claude」。
+// 现在它只是事件表里带来源的一条，这个名字只在迁移旧文件时还认。
+const kindBusyClaude core.Kind = "busy_claude"
 
 // claudeSources 是算作 Claude 的来源 id：Claude Code 的 hook 和 Claude 桌面联动。
 var claudeSources = []string{"claude-code", "claude"}
 
-// Kinds 是可以配置显示方式的状态，顺序就是界面上的排列顺序。
+// Kinds 是事件里可以选的状态，顺序就是界面上的排列顺序。
 //
 // 不含 idle：空闲永远是不显示。让它可配置只会多出一种
 // 「我把空闲配成了常亮，然后以为程序卡在某个状态上」的困惑。
 var Kinds = []core.Kind{
-	core.KindBusy, KindBusyClaude, core.KindWaiting, core.KindDone, core.KindFailed, core.KindProgress,
+	core.KindBusy, core.KindWaiting, core.KindDone, core.KindFailed, core.KindProgress,
 }
 
-// Effects 是可选的显示效果，顺序就是界面上的排列顺序。
-var Effects = []core.IntentKind{
+// MatrixEffects 是点阵效果库里可选的效果，顺序就是界面上的排列顺序。
+var MatrixEffects = []core.IntentKind{
 	core.IntentSpinner, core.IntentClaude, core.IntentAnim, core.IntentBreathe, core.IntentCheck, core.IntentCross,
 	core.IntentPattern, core.IntentProgress, core.IntentSolid, core.IntentOff,
 }
 
-// maxPeriod 是动画周期的上限。再慢就看不出它在动了，多半是填错了单位。
-const maxPeriod = time.Minute
-
-// Set 是一套映射规则。
-//
-// v1 只做「状态 → 意图」这一层，不做条件表达式、不做可视化编辑器。
-// 规则引擎是个无底洞，等真有人提出预设满足不了的需求再说。
-type Set struct {
-	// ByKind 是状态到意图的映射，缺省的状态按 IntentOff 处理。
-	ByKind map[core.Kind]core.Intent
+// KeysEffects 是背光效果库里可选的效果，顺序就是界面上的排列顺序。
+var KeysEffects = []core.IntentKind{
+	core.IntentSweep, core.IntentFill, core.IntentBurst, core.IntentBreathe, core.IntentWave, core.IntentRainbow,
+	core.IntentFollow, core.IntentProgress, core.IntentSolid, core.IntentOff,
 }
 
-// Default 返回开箱预设。
-func Default() Set {
-	return Set{ByKind: map[core.Kind]core.Intent{
-		core.KindIdle: {Kind: core.IntentOff},
+const (
+	// maxPeriod 是动画周期的上限。再慢就看不出它在动了，多半是填错了单位。
+	maxPeriod = time.Minute
+	// maxItems 是每个库和事件表的条数上限。不是功能限制，是防止一个写坏的文件把界面拖死。
+	maxItems = 200
+	// maxName 是名字的长度上限（按字符算）。
+	maxName = 60
+	// maxSources 是一条事件最多列几个来源。
+	maxSources = 16
+)
+
+// idPattern 是库里每一项的 id：会出现在 JSON 引用和 URL 里，所以只收最保守的字符。
+var idPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+
+// Effect 是库里的一个效果：点阵库和背光库的条目都是它。
+type Effect struct {
+	// ID 是稳定的引用名，场景靠它指过来。
+	ID string
+	// Name 是给人看的名字，随便改。
+	Name string
+	// Intent 是这个效果画什么。Progress 和 Blink 是运行时数据，这里永远是零值。
+	Intent core.Intent
+}
+
+// Scene 是一个场景：一个点阵效果加一个背光效果，任一个可以为空（那一面不显示）。
+type Scene struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Matrix string `json:"matrix"`
+	Keys   string `json:"keys"`
+}
+
+// Event 是事件表里的一条：来源 + 状态 → 场景。
+type Event struct {
+	// Sources 为空表示任意来源；否则要求造成这个状态的事件**全部**来自这些来源。
+	Sources []string `json:"sources"`
+	Kind    core.Kind `json:"kind"`
+	Scene   string    `json:"scene"`
+}
+
+// Set 是一整套灯效：三个库加事件表。
+//
+// 仍然不做条件表达式、不做可视化规则引擎。规则引擎是个无底洞，
+// 这一版只比「状态 → 效果」多了「来源」一个维度。
+type Set struct {
+	Matrix []Effect
+	Keys   []Effect
+	Scenes []Scene
+	// Events 是有序的，从上往下第一条匹配的生效。
+	Events []Event
+}
+
+// legacy 是旧模型里的状态，按原来界面上的顺序。迁移和开箱预设都从它出发。
+var legacy = []struct {
+	kind core.Kind
+	slug string
+	name string
+}{
+	{core.KindBusy, "busy", "正在干活"},
+	{kindBusyClaude, "busy-claude", "只有 Claude 在干活"},
+	{core.KindWaiting, "waiting", "等你回话"},
+	{core.KindDone, "done", "干完了"},
+	{core.KindFailed, "failed", "出错了"},
+	{core.KindProgress, "progress", "进行中"},
+}
+
+func legacyDefault() map[core.Kind]core.Intent {
+	return map[core.Kind]core.Intent{
 		core.KindBusy: {Kind: core.IntentSpinner, Color: colorBusy},
 		// 用户看过各个版本后挑的是「书写」这一个：星芒的射线一直在伸缩，最像在干活
-		KindBusyClaude:    {Kind: core.IntentAnim, Anim: "spark_writing", Color: colorClaude},
+		kindBusyClaude:    {Kind: core.IntentAnim, Anim: "spark_writing", Color: colorClaude},
 		core.KindWaiting:  {Kind: core.IntentBreathe, Color: colorWaiting},
 		core.KindDone:     {Kind: core.IntentCheck, Color: colorDone},
 		core.KindFailed:   {Kind: core.IntentCross, Color: colorFailed},
 		core.KindProgress: {Kind: core.IntentProgress, Color: colorBusy},
-	}}
+	}
 }
 
-// Intent 算出某个聚合状态该显示什么。
-func (s Set) Intent(a core.Aggregate) core.Intent {
-	kind := a.Kind
-	if kind == core.KindBusy && onlyClaude(a.Events) {
-		kind = KindBusyClaude
+// keysFor 给一个点阵效果配上旧版本里它在背光上的画法，迁移之后键盘上看到的和以前一样。
+func keysFor(in core.Intent) core.Intent {
+	out := core.Intent{Color: in.Color, Period: in.Period}
+	switch in.Kind {
+	case core.IntentSpinner, core.IntentClaude, core.IntentAnim:
+		out.Kind = core.IntentSweep
+	case core.IntentCheck, core.IntentPattern:
+		out.Kind = core.IntentFill
+	case core.IntentCross:
+		out.Kind = core.IntentBurst
+	case core.IntentBreathe, core.IntentProgress, core.IntentSolid:
+		out.Kind = in.Kind
+	default:
+		out.Kind = core.IntentOff
 	}
-	in, ok := s.ByKind[kind]
-	if !ok {
-		return core.Intent{Kind: core.IntentOff}
-	}
-	// 进度是运行时数据，不在规则里写死
-	in.Progress = a.Progress
-	in.Blink = a.Unread > 0 && a.Outstanding > 0
-	return in
+	return out
 }
 
-// onlyClaude 报告正在干活的是不是全都是 Claude。
+// migrate 把旧的「状态 → 效果」表变成三个库加事件表。
 //
-// 只看 busy 和 progress：主状态是 busy 时不可能有 waiting / failed（它们优先级更高）；
-// done 是干完了的，别家刚干完不妨碍「现在只有 Claude 在跑」。
-func onlyClaude(events []core.Event) bool {
-	any := false
-	for _, e := range events {
-		if e.Kind != core.KindBusy && e.Kind != core.KindProgress {
+// 「只有 Claude」排在事件表最前：第一条匹配的生效，它比不挑来源的 busy 更具体。
+func migrate(old map[core.Kind]core.Intent) Set {
+	var s Set
+	var first, rest []Event
+	for _, l := range legacy {
+		in, ok := old[l.kind]
+		if !ok || in.Kind == "" {
+			in = core.Intent{Kind: core.IntentOff}
+		}
+		s.Matrix = append(s.Matrix, Effect{ID: "m-" + l.slug, Name: l.name, Intent: in})
+		s.Keys = append(s.Keys, Effect{ID: "k-" + l.slug, Name: l.name, Intent: keysFor(in)})
+		s.Scenes = append(s.Scenes, Scene{ID: "s-" + l.slug, Name: l.name, Matrix: "m-" + l.slug, Keys: "k-" + l.slug})
+		if l.kind == kindBusyClaude {
+			first = append(first, Event{Sources: slices.Clone(claudeSources), Kind: core.KindBusy, Scene: "s-" + l.slug})
+		} else {
+			rest = append(rest, Event{Sources: []string{}, Kind: l.kind, Scene: "s-" + l.slug})
+		}
+	}
+	s.Events = append(first, rest...)
+	return s
+}
+
+// Default 返回开箱预设。它就是旧预设迁移之后的样子，两条路径不会各长各的。
+func Default() Set { return migrate(legacyDefault()) }
+
+func find(lib []Effect, id string) (core.Intent, bool) {
+	for _, e := range lib {
+		if e.ID == id {
+			return e.Intent, true
+		}
+	}
+	return core.Intent{Kind: core.IntentOff}, false
+}
+
+// MatrixLook 返回只演示一个点阵效果时的样子，id 不存在时 ok 为假。
+func (s Set) MatrixLook(id string) (core.Look, bool) {
+	in, ok := find(s.Matrix, id)
+	return core.Look{Matrix: in, Keys: core.Intent{Kind: core.IntentOff}}, ok
+}
+
+// KeysLook 返回只演示一个背光效果时的样子，id 不存在时 ok 为假。
+func (s Set) KeysLook(id string) (core.Look, bool) {
+	in, ok := find(s.Keys, id)
+	return core.Look{Matrix: core.Intent{Kind: core.IntentOff}, Keys: in}, ok
+}
+
+// SceneLook 返回一个场景的样子，id 不存在时 ok 为假。
+func (s Set) SceneLook(id string) (core.Look, bool) {
+	for _, sc := range s.Scenes {
+		if sc.ID != id {
 			continue
 		}
-		if !slices.Contains(claudeSources, e.Source) {
+		// 引用为空或者指空了都按不显示处理；校验保证了落盘的不会指空
+		m, _ := find(s.Matrix, sc.Matrix)
+		k, _ := find(s.Keys, sc.Keys)
+		return core.Look{Matrix: m, Keys: k}, true
+	}
+	return offLook(), false
+}
+
+func offLook() core.Look {
+	return core.Look{Matrix: core.Intent{Kind: core.IntentOff}, Keys: core.Intent{Kind: core.IntentOff}}
+}
+
+// Look 算出某个聚合状态该显示什么：事件表从上往下第一条匹配的。
+func (s Set) Look(a core.Aggregate) core.Look {
+	for _, e := range s.Events {
+		if e.Kind != a.Kind || !onlyFrom(e.Sources, a) {
+			continue
+		}
+		look, _ := s.SceneLook(e.Scene)
+		return live(look, a)
+	}
+	return offLook()
+}
+
+// live 把运行时数据填进去：进度和「还有别的没干完」不在库里写死。
+func live(l core.Look, a core.Aggregate) core.Look {
+	blink := a.Unread > 0 && a.Outstanding > 0
+	l.Matrix.Progress, l.Matrix.Blink = a.Progress, blink
+	l.Keys.Progress, l.Keys.Blink = a.Progress, blink
+	return l
+}
+
+// onlyFrom 报告造成当前主状态的事件是不是全都来自 sources。sources 为空表示不挑。
+//
+// 是「全部来自」而不是「包含」：Claude 和 Codex 同时在跑时该显示通用的那个，
+// 而不是事件表里谁排在前面显示谁的。
+//
+// 主状态是 busy / progress 时两种事件都算「在干活」：别家刚干完（done）
+// 不妨碍「现在只有 Claude 在跑」，但别家在跑进度条就妨碍。
+func onlyFrom(sources []string, a core.Aggregate) bool {
+	if len(sources) == 0 {
+		return true
+	}
+	working := func(k core.Kind) bool { return k == core.KindBusy || k == core.KindProgress }
+	any := false
+	for _, e := range a.Events {
+		if e.Kind != a.Kind && !(working(e.Kind) && working(a.Kind)) {
+			continue
+		}
+		if !slices.Contains(sources, e.Source) {
 			return false
 		}
 		any = true
@@ -108,11 +263,13 @@ func onlyClaude(events []core.Event) bool {
 	return any
 }
 
-// rule 是一条规则落盘和过 HTTP 时的形状。
+// item 是一个效果落盘和过 HTTP 时的形状。旧文件里每个状态的值也是它（不带 id 和 name）。
 //
 // 单独定义而不是给 core.Intent 加 json tag：颜色写成 #rrggbb、周期写成毫秒，
 // 用户会手工改这个文件，{"R":0,"G":140,"B":255} 和一串纳秒整数没人想手写。
-type rule struct {
+type item struct {
+	ID       string   `json:"id,omitempty"`
+	Name     string   `json:"name,omitempty"`
 	Effect   string   `json:"effect"`
 	Color    string   `json:"color"`
 	PeriodMs int64    `json:"period_ms,omitempty"`
@@ -121,69 +278,239 @@ type rule struct {
 	Anim string `json:"anim,omitempty"`
 }
 
-// MarshalJSON 把规则写成 {"busy": {"effect": "spinner", "color": "#008cff"}, ...}。
-func (s Set) MarshalJSON() ([]byte, error) {
-	out := make(map[string]rule, len(Kinds))
-	for _, k := range Kinds {
-		in := s.ByKind[k]
-		if in.Kind == "" {
-			in.Kind = core.IntentOff
-		}
-		out[string(k)] = rule{
-			Effect:   string(in.Kind),
-			Color:    fmt.Sprintf("#%02x%02x%02x", in.Color.R, in.Color.G, in.Color.B),
-			PeriodMs: in.Period.Milliseconds(),
-			Cells:    in.Cells,
-			Anim:     in.Anim,
-		}
-	}
-	return json.Marshal(out)
+// doc 是新格式的文件。
+type doc struct {
+	Version int     `json:"version"`
+	Matrix  []item  `json:"matrix"`
+	Keys    []item  `json:"keys"`
+	Scenes  []Scene `json:"scenes"`
+	Events  []Event `json:"events"`
 }
 
-// UnmarshalJSON 解析规则。JSON 里没出现的状态保持预设值。
-//
-// 从预设开始往上盖，而不是从空表开始：以后新增一种状态时，
-// 老的规则文件里没有它，不能因此让这个状态什么都不显示。
+func toItem(e Effect) item {
+	in := e.Intent
+	if in.Kind == "" {
+		in.Kind = core.IntentOff
+	}
+	return item{
+		ID: e.ID, Name: e.Name,
+		Effect:   string(in.Kind),
+		Color:    fmt.Sprintf("#%02x%02x%02x", in.Color.R, in.Color.G, in.Color.B),
+		PeriodMs: in.Period.Milliseconds(),
+		Cells:    in.Cells,
+		Anim:     in.Anim,
+	}
+}
+
+// MarshalJSON 写成 ADR 0005 里的新格式。
+func (s Set) MarshalJSON() ([]byte, error) {
+	d := doc{Version: 2, Matrix: []item{}, Keys: []item{}, Scenes: []Scene{}, Events: []Event{}}
+	for _, e := range s.Matrix {
+		d.Matrix = append(d.Matrix, toItem(e))
+	}
+	for _, e := range s.Keys {
+		d.Keys = append(d.Keys, toItem(e))
+	}
+	d.Scenes = append(d.Scenes, s.Scenes...)
+	for _, e := range s.Events {
+		if e.Sources == nil {
+			e.Sources = []string{}
+		}
+		d.Events = append(d.Events, e)
+	}
+	return json.Marshal(d)
+}
+
+// UnmarshalJSON 解析灯效。认两种格式：新格式，和旧的 {"busy": {...}} 表（自动迁移）。
 func (s *Set) UnmarshalJSON(data []byte) error {
-	var in map[string]rule
-	if err := json.Unmarshal(data, &in); err != nil {
-		return fmt.Errorf("规则不是合法的 JSON: %w", err)
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		return fmt.Errorf("灯效不是合法的 JSON: %w", err)
+	}
+	isNew := false
+	for _, k := range []string{"version", "matrix", "keys", "scenes", "events"} {
+		if _, ok := top[k]; ok {
+			isNew = true
+		}
+	}
+	if !isNew {
+		return s.unmarshalLegacy(top)
 	}
 
-	out := Default()
-	for name, r := range in {
-		kind := core.Kind(name)
-		if !slices.Contains(Kinds, kind) {
-			return fmt.Errorf("不认识的状态 %q，可配置的状态是 %v", name, Kinds)
-		}
-		effect := core.IntentKind(r.Effect)
-		if !slices.Contains(Effects, effect) {
-			return fmt.Errorf("状态 %s 的效果 %q 不存在，可选的效果是 %v", name, r.Effect, Effects)
-		}
-		color, err := parseColor(r.Color)
-		if err != nil {
-			return fmt.Errorf("状态 %s 的颜色不对: %w", name, err)
-		}
-		period := time.Duration(r.PeriodMs) * time.Millisecond
-		if period < 0 || period > maxPeriod {
-			return fmt.Errorf("状态 %s 的动画周期 %d 毫秒超出范围，要在 0 到 %d 之间（0 表示用默认速度）",
-				name, r.PeriodMs, maxPeriod.Milliseconds())
-		}
-		cells, err := checkCells(effect, r.Cells)
-		if err != nil {
-			return fmt.Errorf("状态 %s 的图案不对: %w", name, err)
-		}
-		// 别的效果带了 anim 就丢掉，理由和 cells 一样：界面切换效果时可能顺手带过来
-		anim := ""
-		if effect == core.IntentAnim {
-			if _, ok := core.FindAnim(r.Anim); !ok {
-				return fmt.Errorf("状态 %s 选的动画 %q 不在动画库里，可选的是 %v", name, r.Anim, animIDs())
-			}
-			anim = r.Anim
-		}
-		out.ByKind[kind] = core.Intent{Kind: effect, Color: color, Period: period, Cells: cells, Anim: anim}
+	var d doc
+	if err := json.Unmarshal(data, &d); err != nil {
+		return fmt.Errorf("灯效的格式不对: %w", err)
+	}
+	var out Set
+	var err error
+	if out.Matrix, err = parseLib(d.Matrix, MatrixEffects, "点阵效果"); err != nil {
+		return err
+	}
+	if out.Keys, err = parseLib(d.Keys, KeysEffects, "背光效果"); err != nil {
+		return err
+	}
+	out.Scenes, out.Events = d.Scenes, d.Events
+	if err := out.check(); err != nil {
+		return err
 	}
 	*s = out
+	return nil
+}
+
+// unmarshalLegacy 读旧格式。JSON 里没出现的状态保持预设值：
+// 老文件里可能缺后来才加的状态，不能因此让它什么都不显示。
+func (s *Set) unmarshalLegacy(top map[string]json.RawMessage) error {
+	old := legacyDefault()
+	for name, raw := range top {
+		kind := core.Kind(name)
+		if _, ok := old[kind]; !ok {
+			return fmt.Errorf("不认识的状态 %q", name)
+		}
+		var it item
+		if err := json.Unmarshal(raw, &it); err != nil {
+			return fmt.Errorf("状态 %s 的格式不对: %w", name, err)
+		}
+		in, err := parseIntent(it, MatrixEffects)
+		if err != nil {
+			return fmt.Errorf("状态 %s：%w", name, err)
+		}
+		old[kind] = in
+	}
+	*s = migrate(old)
+	return nil
+}
+
+func parseLib(items []item, allowed []core.IntentKind, what string) ([]Effect, error) {
+	if len(items) > maxItems {
+		return nil, fmt.Errorf("%s太多了，最多 %d 个", what, maxItems)
+	}
+	out := make([]Effect, 0, len(items))
+	seen := map[string]bool{}
+	for _, it := range items {
+		name, err := checkIDName(it.ID, it.Name, what)
+		if err != nil {
+			return nil, err
+		}
+		if seen[it.ID] {
+			return nil, fmt.Errorf("%s里 id %q 出现了两次", what, it.ID)
+		}
+		seen[it.ID] = true
+		in, err := parseIntent(it, allowed)
+		if err != nil {
+			return nil, fmt.Errorf("%s「%s」：%w", what, name, err)
+		}
+		out = append(out, Effect{ID: it.ID, Name: name, Intent: in})
+	}
+	return out, nil
+}
+
+func checkIDName(id, name, what string) (string, error) {
+	if !idPattern.MatchString(id) {
+		return "", fmt.Errorf("%s的 id %q 不对，只能用小写字母、数字和连字符，最长 40 个字符", what, id)
+	}
+	name = strings.TrimSpace(name)
+	if name == "" || len([]rune(name)) > maxName {
+		return "", fmt.Errorf("%s %s 的名字要在 1 到 %d 个字之间", what, id, maxName)
+	}
+	return name, nil
+}
+
+// ParseMatrix 解析并校验一个点阵效果（不看 id 和 name），给预览用。
+func ParseMatrix(raw []byte) (core.Intent, error) { return parseRaw(raw, MatrixEffects) }
+
+// ParseKeys 解析并校验一个背光效果（不看 id 和 name），给预览用。
+func ParseKeys(raw []byte) (core.Intent, error) { return parseRaw(raw, KeysEffects) }
+
+func parseRaw(raw []byte, allowed []core.IntentKind) (core.Intent, error) {
+	var it item
+	if err := json.Unmarshal(raw, &it); err != nil {
+		return core.Intent{}, fmt.Errorf("效果不是合法的 JSON: %w", err)
+	}
+	return parseIntent(it, allowed)
+}
+
+func parseIntent(it item, allowed []core.IntentKind) (core.Intent, error) {
+	effect := core.IntentKind(it.Effect)
+	if !slices.Contains(allowed, effect) {
+		return core.Intent{}, fmt.Errorf("效果 %q 不存在，可选的是 %v", it.Effect, allowed)
+	}
+	// 彩虹、跟随点阵这些效果不用颜色，界面可能干脆不带；空的按黑色收下
+	var color core.RGB
+	if it.Color != "" {
+		var err error
+		if color, err = parseColor(it.Color); err != nil {
+			return core.Intent{}, fmt.Errorf("颜色不对: %w", err)
+		}
+	}
+	period := time.Duration(it.PeriodMs) * time.Millisecond
+	if period < 0 || period > maxPeriod {
+		return core.Intent{}, fmt.Errorf("动画周期 %d 毫秒超出范围，要在 0 到 %d 之间（0 表示用默认速度）",
+			it.PeriodMs, maxPeriod.Milliseconds())
+	}
+	cells, err := checkCells(effect, it.Cells)
+	if err != nil {
+		return core.Intent{}, fmt.Errorf("图案不对: %w", err)
+	}
+	// 别的效果带了 anim 就丢掉，理由和 cells 一样：界面切换效果时可能顺手带过来
+	anim := ""
+	if effect == core.IntentAnim {
+		if _, ok := core.FindAnim(it.Anim); !ok {
+			return core.Intent{}, fmt.Errorf("选的动画 %q 不在动画库里，可选的是 %v", it.Anim, animIDs())
+		}
+		anim = it.Anim
+	}
+	return core.Intent{Kind: effect, Color: color, Period: period, Cells: cells, Anim: anim}, nil
+}
+
+// check 校验场景和事件，以及它们的引用。整份一起查，才抓得到
+// 「删了一个还被场景用着的效果」这种悬空引用。
+func (s *Set) check() error {
+	if len(s.Scenes) > maxItems || len(s.Events) > maxItems {
+		return fmt.Errorf("场景和事件各自最多 %d 条", maxItems)
+	}
+	has := func(lib []Effect, id string) bool {
+		_, ok := find(lib, id)
+		return ok
+	}
+	scenes := map[string]string{}
+	for i := range s.Scenes {
+		sc := &s.Scenes[i]
+		name, err := checkIDName(sc.ID, sc.Name, "场景")
+		if err != nil {
+			return err
+		}
+		sc.Name = name
+		if _, dup := scenes[sc.ID]; dup {
+			return fmt.Errorf("场景里 id %q 出现了两次", sc.ID)
+		}
+		scenes[sc.ID] = name
+		if sc.Matrix != "" && !has(s.Matrix, sc.Matrix) {
+			return fmt.Errorf("场景「%s」用的点阵效果 %q 不存在（可能刚被删掉）", name, sc.Matrix)
+		}
+		if sc.Keys != "" && !has(s.Keys, sc.Keys) {
+			return fmt.Errorf("场景「%s」用的背光效果 %q 不存在（可能刚被删掉）", name, sc.Keys)
+		}
+	}
+	for i := range s.Events {
+		e := &s.Events[i]
+		if !slices.Contains(Kinds, e.Kind) {
+			return fmt.Errorf("第 %d 条事件的状态 %q 不存在，可选的是 %v", i+1, e.Kind, Kinds)
+		}
+		if _, ok := scenes[e.Scene]; !ok {
+			return fmt.Errorf("第 %d 条事件用的场景 %q 不存在（可能刚被删掉）", i+1, e.Scene)
+		}
+		if len(e.Sources) > maxSources {
+			return fmt.Errorf("第 %d 条事件的来源太多了，最多 %d 个", i+1, maxSources)
+		}
+		if e.Sources == nil {
+			e.Sources = []string{}
+		}
+		for _, src := range e.Sources {
+			if src == "" || len(src) > 64 || strings.TrimSpace(src) != src {
+				return fmt.Errorf("第 %d 条事件的来源 %q 不对，要是 1 到 64 个字符的来源 id", i+1, src)
+			}
+		}
+	}
 	return nil
 }
 
@@ -236,9 +563,9 @@ func parseColor(s string) (core.RGB, error) {
 	return c, nil
 }
 
-// Store 是运行中的那一套规则：渲染循环从这里读，界面往这里写。
+// Store 是运行中的那一套灯效：渲染循环从这里读，界面往这里写。
 type Store struct {
-	// save 把规则落盘，为 nil 时只改内存（测试、无配置目录的场合）。
+	// save 把灯效落盘，为 nil 时只改内存（测试、无配置目录的场合）。
 	save func(Set) error
 
 	mu   sync.RWMutex
@@ -248,27 +575,27 @@ type Store struct {
 
 // demo 是一次「在键盘上试一下」。
 type demo struct {
-	kind  core.Kind
+	look  core.Look
 	from  time.Time
 	until time.Time
 }
 
-// NewStore 建一个规则仓库。
+// NewStore 建一个灯效仓库。initial 是零值时用开箱预设。
 func NewStore(initial Set, save func(Set) error) *Store {
-	if initial.ByKind == nil {
+	if initial.Matrix == nil && initial.Keys == nil && initial.Scenes == nil && initial.Events == nil {
 		initial = Default()
 	}
 	return &Store{set: initial, save: save}
 }
 
-// Get 返回当前规则的快照。
+// Get 返回当前灯效的快照。
 func (st *Store) Get() Set {
 	st.mu.RLock()
 	defer st.mu.RUnlock()
 	return st.set.clone()
 }
 
-// Put 换上一套新规则。
+// Put 换上一套新灯效。
 //
 // 先落盘再生效：盘没写成功就不能让屏幕先变，否则用户看着改好了，
 // 重启之后又变回去，而且当时没有任何报错。
@@ -285,36 +612,43 @@ func (st *Store) Put(s Set) error {
 	return nil
 }
 
-// Demo 让屏幕在接下来的 d 这段时间里按 kind 的规则显示，不管真实状态是什么。
-//
-// 为什么不直接塞一条假事件进聚合器：聚合有优先级，agent 正在干活时
-// 塞一条 done 进去根本上不了屏，「试一下」就成了「没反应」。
-func (st *Store) Demo(kind core.Kind, d time.Duration, now time.Time) {
-	st.mu.Lock()
-	st.demo = demo{kind: kind, from: now, until: now.Add(d)}
-	st.mu.Unlock()
-}
-
 // demoProgress 是试进度条时显示的进度。取一个一眼能看出「填了一部分」的值。
 const demoProgress = 0.6
 
-// Resolve 算出 now 这一刻屏幕该显示什么，以及这个画面是从什么时候开始的。
+// Demo 让键盘在接下来的 d 这段时间里显示 look，不管真实状态是什么。
+//
+// 为什么不直接塞一条假事件进聚合器：聚合有优先级，agent 正在干活时
+// 塞一条 done 进去根本上不了屏，「试一下」就成了「没反应」。
+func (st *Store) Demo(look core.Look, d time.Duration, now time.Time) {
+	look.Matrix.Progress, look.Keys.Progress = demoProgress, demoProgress
+	look.Matrix.Blink, look.Keys.Blink = false, false
+	st.mu.Lock()
+	st.demo = demo{look: look, from: now, until: now.Add(d)}
+	st.mu.Unlock()
+}
+
+// Resolve 算出 now 这一刻键盘该显示什么，以及这个画面是从什么时候开始的。
 //
 // 第二个返回值给动画当起点：状态一变，对号就从头一笔笔画，而不是上来就是半截。
-func (st *Store) Resolve(a core.Aggregate, now time.Time) (core.Intent, time.Time) {
+func (st *Store) Resolve(a core.Aggregate, now time.Time) (core.Look, time.Time) {
 	st.mu.RLock()
 	defer st.mu.RUnlock()
 
 	if d := st.demo; now.Before(d.until) {
-		return st.set.Intent(core.Aggregate{Kind: d.kind, Progress: demoProgress}), d.from
+		return d.look, d.from
 	}
-	return st.set.Intent(a), a.Since
+	return st.set.Look(a), a.Since
 }
 
 func (s Set) clone() Set {
-	out := Set{ByKind: make(map[core.Kind]core.Intent, len(s.ByKind))}
-	for k, v := range s.ByKind {
-		out.ByKind[k] = v
+	out := Set{
+		Matrix: slices.Clone(s.Matrix),
+		Keys:   slices.Clone(s.Keys),
+		Scenes: slices.Clone(s.Scenes),
+		Events: slices.Clone(s.Events),
+	}
+	for i := range out.Events {
+		out.Events[i].Sources = slices.Clone(out.Events[i].Sources)
 	}
 	return out
 }

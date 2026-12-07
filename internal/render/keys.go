@@ -23,6 +23,14 @@ const (
 	// settleLow 是图案入场扫完之后呼吸的最低亮度。比纯呼吸高：
 	// 对号叉号是「结果」，要一直看得出是什么颜色，不能暗到像在等人回话。
 	settleLow = 0.45
+	// wavePeriod 是明暗波流过一个波长的时长；waveLen 是波长，占整板宽度的比例。
+	wavePeriod = 2400 * time.Millisecond
+	waveLen    = 0.6
+	// rainbowPeriod 是彩虹整个色环流过一遍的时长。
+	rainbowPeriod = 6 * time.Second
+	// followGain 是「跟随点阵」时背光相对点阵的亮度。压一点：点阵只有 36 格，
+	// 铺到八十多颗灯上面积大了好几倍，同样的亮度会抢过屏幕本身。
+	followGain = 0.7
 )
 
 // RenderKeys 把一个 Intent 在 elapsed 这一刻栅格化成逐键背光的一帧。
@@ -65,14 +73,26 @@ func RenderKeys(in core.Intent, keys []device.KeyPos, elapsed time.Duration) dev
 		k := breathe(phase(elapsed, pick(in.Period, breathePeriod)), 0.15)
 		set(func(float64) float64 { return k })
 
-	case core.IntentSpinner, core.IntentClaude, core.IntentAnim:
+	case core.IntentSweep, core.IntentSpinner, core.IntentClaude, core.IntentAnim:
 		// 光头从板子左边外面进、右边外面出，扫完一趟再从左边进来：
 		// 头尾都留在板外，光不会在边上突然消失或凭空出现
 		p := phase(elapsed, pick(in.Period, sweepPeriod))
 		head := -sweepWidth + p*(1+sweepWidth+sweepTail)
 		set(func(x float64) float64 { return keysBase + (1-keysBase)*chase(x, head) })
 
-	case core.IntentCheck, core.IntentCross, core.IntentPattern:
+	case core.IntentWave:
+		p := phase(elapsed, pick(in.Period, wavePeriod))
+		set(func(x float64) float64 { return breathe(x/waveLen-p, 0.12) })
+
+	case core.IntentRainbow:
+		p := phase(elapsed, pick(in.Period, rainbowPeriod))
+		for i, x := range u {
+			if x >= 0 {
+				f.Pix[i] = hue(x - p)
+			}
+		}
+
+	case core.IntentFill, core.IntentBurst, core.IntentCheck, core.IntentCross, core.IntentPattern:
 		draw := pick(in.Period, drawPeriod)
 		frac := drawFrac(elapsed, draw)
 		k := 1.0
@@ -84,7 +104,7 @@ func RenderKeys(in core.Intent, keys []device.KeyPos, elapsed time.Duration) dev
 		}
 		set(func(x float64) float64 {
 			d := x
-			if in.Kind == core.IntentCross {
+			if in.Kind == core.IntentCross || in.Kind == core.IntentBurst {
 				// 叉号从中间向两侧炸开，和对号的「从左写到右」区分开
 				d = math.Abs(x-0.5) * 2
 			}
@@ -152,11 +172,82 @@ func breathe(p, low float64) float64 {
 	return low + (1-low)*(0.5-0.5*math.Cos(2*math.Pi*p))
 }
 
-// RenderSurface 按面的种类挑画法：keys 面走 RenderKeys，其它走 Render。
-// 渲染循环和界面预览都走这一个入口，免得两边对「哪种面用哪种画法」各判一遍。
-func RenderSurface(in core.Intent, s device.Surface, elapsed time.Duration) device.Frame {
-	if s.Kind == device.SurfaceKeys {
-		return RenderKeys(in, s.Keys, elapsed)
+// hue 把 0..1 的色相（可以超出，自动绕回）变成一个饱和的颜色。
+func hue(h float64) core.RGB {
+	h = (h - math.Floor(h)) * 6
+	// 三个通道是同一条梯形曲线错开 1/3 圈
+	ch := func(off float64) uint8 {
+		v := math.Abs(math.Mod(h+off, 6)-3) - 1
+		return uint8(math.Round(255 * math.Max(0, math.Min(1, v))))
 	}
-	return Render(in, s.Caps, elapsed)
+	return core.RGB{R: ch(0), G: ch(4), B: ch(2)}
+}
+
+// follow 把点阵的一帧按每颗灯的物理位置铺到键盘上：点阵横向拉满整板，纵向按行对应。
+func follow(dot device.Frame, keys []device.KeyPos) device.Frame {
+	f := device.Frame{W: len(keys), H: 1, Pix: make([]core.RGB, len(keys))}
+	if dot.W == 0 || dot.H == 0 || len(dot.Pix) < dot.W*dot.H {
+		return f
+	}
+	u := spread(keys)
+	lo, hi := math.Inf(1), math.Inf(-1)
+	for _, k := range keys {
+		if !empty(k) {
+			c := k.Y + k.H/2
+			lo, hi = math.Min(lo, c), math.Max(hi, c)
+		}
+	}
+	for i, k := range keys {
+		if u[i] < 0 {
+			continue
+		}
+		v := 0.5
+		if hi-lo > 1e-9 {
+			v = (k.Y + k.H/2 - lo) / (hi - lo)
+		}
+		x := min(int(u[i]*float64(dot.W)), dot.W-1)
+		y := min(int(v*float64(dot.H)), dot.H-1)
+		f.Pix[i] = Scale(dot.Pix[y*dot.W+x], followGain)
+	}
+	return f
+}
+
+// followCaps 是「跟随点阵」在这把键盘没有点阵面时用的画布：图案的设计网格。
+var followCaps = device.Caps{Width: core.PatternGrid, Height: core.PatternGrid, Color: device.ColorRGB}
+
+// RenderSurface 按面的种类挑画法：keys 面画 look.Keys，其它面画 look.Matrix。
+// 渲染循环和界面预览都走这一个入口，免得两边对「哪种面用哪种画法」各判一遍。
+//
+// 收整个 Look 而不是一个 Intent，是因为「跟随点阵」的背光要知道点阵在画什么。
+func RenderSurface(look core.Look, s device.Surface, elapsed time.Duration) device.Frame {
+	if s.Kind != device.SurfaceKeys {
+		return Render(look.Matrix, s.Caps, elapsed)
+	}
+	if look.Keys.Kind == core.IntentFollow {
+		return follow(Render(look.Matrix, followCaps, elapsed), s.Keys)
+	}
+	return RenderKeys(look.Keys, s.Keys, elapsed)
+}
+
+// LookLoop 返回一个 Look 的预览多久重复一遍，静止画面返回 0。
+// 两个面周期不同时取长的那个：短的在里面多转几圈，长的不会被截断。
+func LookLoop(look core.Look) time.Duration {
+	return max(Loop(look.Matrix), keysLoop(look.Keys))
+}
+
+func keysLoop(in core.Intent) time.Duration {
+	switch in.Kind {
+	case core.IntentSweep:
+		return pick(in.Period, sweepPeriod)
+	case core.IntentWave:
+		return pick(in.Period, wavePeriod)
+	case core.IntentRainbow:
+		return pick(in.Period, rainbowPeriod)
+	case core.IntentFill, core.IntentBurst:
+		// 铺完之后还要看得到它在呼吸，所以比点阵的「画完停一会」长
+		return pick(in.Period, drawPeriod) + breathePeriod
+	case core.IntentFollow:
+		return 0 // 跟着点阵走，周期由点阵那一半给
+	}
+	return Loop(in)
 }
