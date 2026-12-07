@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, token, type Cell, type Diag, type Frame, type Preview, type Rule, type RulesDoc } from './api'
+import { api, token, type ChatStatus, type Cell, type Diag, type Frame, type Preview, type Rule, type RulesDoc } from './api'
 import { Matrix } from './Matrix'
 import { PatternEditor } from './PatternEditor'
 import { Keys } from './Keys'
@@ -89,6 +89,7 @@ export function App() {
     [doc],
   )
 
+  const setup = new URLSearchParams(location.hash.slice(1))
   const dev = diag?.device
   return (
     <main className="mx-auto grid max-w-5xl gap-10 px-6 py-10 md:grid-cols-[minmax(0,5fr)_minmax(0,6fr)] md:py-14">
@@ -96,9 +97,9 @@ export function App() {
         <div className="glass rounded-[2rem] p-[9%]">
           <Matrix w={frame?.w ?? 6} h={frame?.h ?? 6} pix={frame?.pix ?? ''} gap={10} glow={22} />
         </div>
-        <h1 className="mt-8 text-5xl leading-none font-semibold tracking-tight">{STATE_TEXT[kind] ?? kind}</h1>
+        <h1 className="mt-8 text-5xl leading-none font-semibold tracking-tight">{diag?.state.unread ? (diag.state.outstanding ? '部分任务已完成' : '任务已完成') : (STATE_TEXT[kind] ?? kind)}</h1>
         <p className="mt-3 text-dim">
-          {kind === 'idle' ? '没有软件在报状态，屏幕是灭的。' : `已经持续 ${ago(diag?.state.since)}`}
+          {diag?.state.unread ? `${diag.state.unread} 个完成的对话待查看，切回对应对话即可清除提醒。` : kind === 'idle' ? '没有软件在报状态，屏幕是灭的。' : `已经持续 ${ago(diag?.state.since)}`}
         </p>
         <p className="mt-6 flex items-center gap-2 text-sm">
           <span className={`size-2 rounded-full ${dev?.connected ? 'bg-emerald-500' : 'bg-line'}`} />
@@ -109,6 +110,12 @@ export function App() {
               : '没找到键盘。插上后会自动接管，上面的画面是预演。'}
         </p>
         {dev?.warning && <p className="mt-2 text-sm text-amber-700">{dev.warning}</p>}
+        {setup.has('codexError') && <p className="mt-2 text-sm text-red-700">Codex 自动接入失败。{setup.get('codexError')}</p>}
+        {diag?.chatgpt && <ChatLink app="chatgpt" status={diag.chatgpt} />}
+        {diag?.claude && <ChatLink app="claude" status={diag.claude} />}
+        {!diag?.chatgpt && setup.get('codex') === 'ready' && diag && !diag.sources.codex && (
+          <p className="mt-2 text-sm text-dim">已配置 Codex，等待首次上报。首次使用请在终端运行 codex，输入 /hooks，信任 tally 的 5 条命令后新开一个本地对话。</p>
+        )}
         {token === '' && (
           <p className="mt-2 text-sm text-red-700">开发模式下没有 token，在 frontend/.env.local 里写 VITE_TALLY_TOKEN。</p>
         )}
@@ -146,6 +153,39 @@ export function App() {
         <footer className="text-sm text-dim">tally {diag?.version} · 已运行 {diag?.uptime}</footer>
       </div>
     </main>
+  )
+}
+
+function ChatLink({ app, status }: { app: 'chatgpt' | 'claude'; status: ChatStatus }) {
+  const name = app === 'claude' ? 'Claude' : 'ChatGPT'
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  const change = async (enabled: boolean) => {
+    setPending(true)
+    setError('')
+    try {
+      await api.desktopChat(app, enabled)
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setPending(false)
+    }
+  }
+  const enabled = status !== 'off'
+  return (
+    <section className="mt-5 text-sm" aria-label={`${name} 桌面联动`}>
+      <button disabled={pending} onClick={() => change(!enabled)}
+        className="rounded-lg border border-line bg-white px-3 py-2 font-medium disabled:opacity-50">
+        {enabled ? '关闭' : '开启'} {name} 联动
+      </button>
+      <p className="mt-2 text-dim" role="status">{{
+        off: app === 'claude' ? '让键盘跟随 Claude 桌面窗口里的对话。' : '让键盘跟随 Mac 桌面窗口里的普通聊天和 Codex 对话。',
+        permission: '请在系统设置 → 隐私与安全性 → 辅助功能里允许 tally，允许后会自动连接。',
+        waiting: `联动已开启，等待 ${name} 窗口显示对话输入框。`,
+        watching: `联动已开启，正在跟随 ${name} 窗口里的对话。`,
+      }[status]}</p>
+      {error && <p role="alert" className="mt-2 text-red-700">{error}</p>}
+    </section>
   )
 }
 
@@ -316,7 +356,7 @@ const AGENT_HOOKS = [
     id: 'codex',
     name: 'Codex',
     file: '~/.codex/hooks.json',
-    note: '保存后在交互式 codex 里输入 /hooks 批准一次（内容一变就要重新批准）。',
+    note: '首次接入或命令变更后，在 Codex 终端版输入 /hooks，审阅并信任 tally 命令。',
     events: { UserPromptSubmit: 'busy', PreToolUse: 'busy', PermissionRequest: 'waiting', Stop: 'done', SessionEnd: 'end' },
     matchers: {} as Record<string, string>,
   },
@@ -355,7 +395,7 @@ function Sources({ diag }: { diag: Diag | null }) {
   return (
     <div className="mt-4 rounded-2xl bg-plate p-4">
       {names.length === 0 ? (
-        <p className="text-dim">这次启动以来还没有软件报过状态。把下面的命令配成 agent 的 hook 就能接上。</p>
+        <p className="text-dim">这次启动以来还没有软件报过状态。</p>
       ) : (
         <ul className="grid gap-2">
           {names.map((n) => {

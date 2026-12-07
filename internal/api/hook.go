@@ -69,11 +69,7 @@ func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
 		TTL:    hookTTL,
 	}
 
-	s.mu.Lock()
-	s.lastSeen[ev.Source] = ev.At
-	s.mu.Unlock()
-
-	s.agg.Put(ev)
+	s.Publish(ev)
 	w.WriteHeader(http.StatusNoContent)
 }
 

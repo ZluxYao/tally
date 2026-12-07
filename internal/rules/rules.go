@@ -69,6 +69,7 @@ func (s Set) Intent(a core.Aggregate) core.Intent {
 	}
 	// 进度是运行时数据，不在规则里写死
 	in.Progress = a.Progress
+	in.Blink = a.Unread > 0 && a.Outstanding > 0
 	return in
 }
 

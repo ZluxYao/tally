@@ -14,6 +14,10 @@ const KindIdle Kind = "idle"
 
 // Aggregate 是某一刻的聚合结果。
 type Aggregate struct {
+	// Unread 是等待用户查看的完成数。
+	Unread int
+	// Outstanding 是仍在执行、等待输入或需要处理的任务数。
+	Outstanding int
 	// Kind 是当前要呈现的主状态，没有任何活动时为 KindIdle。
 	Kind Kind
 	// Since 是当前主状态最早一条事件的时间，用来显示「已经忙了多久」。
@@ -109,6 +113,13 @@ func (a *Aggregator) Snapshot(now time.Time) Aggregate {
 	best := 0
 	for _, e := range live {
 		p := priority(e.Kind)
+		if e.Kind == KindDone && e.AwaitView {
+			out.Unread++
+			p = 60
+		}
+		if e.Kind != KindDone {
+			out.Outstanding++
+		}
 		if p < best {
 			continue
 		}

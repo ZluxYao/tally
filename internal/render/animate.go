@@ -54,6 +54,10 @@ func Render(in core.Intent, caps device.Caps, elapsed time.Duration) device.Fram
 
 	f := New(caps.Width, caps.Height)
 
+	// 半秒亮、半秒灭；小屏和单灯也使用同一相位。
+	if in.Blink && phase(elapsed, time.Second) >= 0.5 {
+		return Fit(f, caps)
+	}
 	switch in.Kind {
 	case core.IntentOff:
 		// 留全黑
@@ -71,7 +75,11 @@ func Render(in core.Intent, caps device.Caps, elapsed time.Duration) device.Fram
 		spinner(f, in, elapsed)
 
 	case core.IntentCheck, core.IntentCross, core.IntentPattern:
-		Pattern(f, cells(in), drawFrac(elapsed, pick(in.Period, drawPeriod)), in.Color)
+		frac := drawFrac(elapsed, pick(in.Period, drawPeriod))
+		if in.Blink {
+			frac = 1
+		}
+		Pattern(f, cells(in), frac, in.Color)
 
 	case core.IntentProgress:
 		progress(f, in)

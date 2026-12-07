@@ -17,10 +17,14 @@ export interface AgentEvent {
   at: string
 }
 
+export type ChatStatus = 'off' | 'permission' | 'waiting' | 'watching'
+
 export interface Diag {
+  claude?: ChatStatus
+  chatgpt?: ChatStatus
   version: string
   uptime: string
-  state: { kind: string; since: string | null; events: AgentEvent[] }
+  state: { kind: string; unread?: number; outstanding?: number; since: string | null; events: AgentEvent[] }
   sources: Record<string, string>
   device: {
     connected: boolean
@@ -112,6 +116,7 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 }
 
 export const api = {
+  desktopChat: (app: 'chatgpt' | 'claude', enabled: boolean) => call<void>('PUT', `/v1/${app}`, { enabled }),
   diag: () => call<Diag>('GET', '/v1/diag'),
   frame: () => call<Frame>('GET', '/v1/frame'),
   rules: () => call<RulesDoc>('GET', '/v1/rules'),

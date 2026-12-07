@@ -43,6 +43,10 @@ const (
 // 所有字段都必须是可比较的类型（别塞切片和 map）：Load 靠 `!=` 判断有没有
 // 真的补过默认值，以此决定要不要回写文件。加个切片字段编译就会在那里炸。
 type Config struct {
+	// ChatGPT 表示用户已开启桌面聊天窗口联动。
+	ChatGPT bool `json:"chatgpt,omitempty"`
+	// Claude 表示用户已开启 Claude 桌面窗口联动。
+	Claude bool `json:"claude,omitempty"`
 	// Port 是本地 HTTP 入口监听的端口，同时充当单实例锁（见 singleton.go）。
 	Port int `json:"port"`
 

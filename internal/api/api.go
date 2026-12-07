@@ -52,6 +52,10 @@ type Diagnosable interface {
 
 // Options 是 New 的参数。
 type Options struct {
+	// ChatGPT 是可选的桌面窗口联动开关。
+	ChatGPT DesktopChatControl
+	// Claude 是 Claude 桌面窗口联动开关。
+	Claude DesktopChatControl
 	// Aggregator 是事件的去处，必填。
 	Aggregator *core.Aggregator
 	// Token 是 Bearer token，必填：空 token 会让除 /v1/health 以外的所有端点一律拒绝，
@@ -73,11 +77,19 @@ type Options struct {
 	Keys *keys.Service
 }
 
+// DesktopChatControl 让桌面版向本地界面提供联动状态和开关。
+type DesktopChatControl interface {
+	Status() string
+	SetEnabled(bool) error
+}
+
 // Server 是本地 API 服务。
 //
 // 它不自己监听端口：listener 由调用方创建后传给 Serve。端口同时是单实例锁
 // （绑不上就说明已经有一个 tally 在跑），这件事不该在两个地方各做一遍。
 type Server struct {
+	chatgpt      DesktopChatControl
+	claude       DesktopChatControl
 	agg          *core.Aggregator
 	token        string
 	version      string
@@ -105,6 +117,8 @@ func New(opts Options) *Server {
 		ping = defaultPingInterval
 	}
 	s := &Server{
+		chatgpt:      opts.ChatGPT,
+		claude:       opts.Claude,
 		agg:          opts.Aggregator,
 		token:        opts.Token,
 		version:      opts.Version,
@@ -149,6 +163,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	// 带方法的模式（Go 1.22）顺手把「路径对、方法不对」变成 405，不用自己判。
+	mux.HandleFunc("PUT /v1/claude", s.authed(desktopChatHandler(s.claude)))
+	mux.HandleFunc("PUT /v1/chatgpt", s.authed(desktopChatHandler(s.chatgpt)))
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
 	mux.HandleFunc("POST /v1/event", s.authed(s.handleEvent))
 	mux.HandleFunc("POST /v1/hook/{source}/{action}", s.authed(s.handleHook))
@@ -255,11 +271,7 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.mu.Lock()
-	s.lastSeen[ev.Source] = ev.At
-	s.mu.Unlock()
-
-	s.agg.Put(ev)
+	s.Publish(ev)
 
 	// 顺带把结果状态回给调用方：hook 多半是一行 curl，这样一眼能看出
 	// 「我报的 busy 到底有没有上屏」，而不用再去查一次 /v1/state。
@@ -332,6 +344,8 @@ type eventView struct {
 
 // stateResponse 是 GET /v1/state 的响应。
 type stateResponse struct {
+	Unread      int `json:"unread,omitempty"`
+	Outstanding int `json:"outstanding,omitempty"`
 	// Kind 是当前上屏的主状态，没有活动时是 "idle"。
 	Kind string `json:"kind"`
 	// Since 是主状态最早一条事件的时间，idle 时为 null。
@@ -345,7 +359,8 @@ type stateResponse struct {
 func (s *Server) state(now time.Time) stateResponse {
 	agg := s.agg.Snapshot(now)
 	out := stateResponse{
-		Kind:     string(agg.Kind),
+		Kind:   string(agg.Kind),
+		Unread: agg.Unread, Outstanding: agg.Outstanding,
 		Progress: agg.Progress,
 		Events:   make([]eventView, 0, len(agg.Events)),
 	}
@@ -376,6 +391,8 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 // 诊断是一等公民：别人报 bug 的时候，你需要的就是这一坨。前身项目真正破案靠的是
 // 一对计数器（「调用 75 次 / 推 5 帧」），一眼就看出循环正常而去重在吞帧。
 type diagResponse struct {
+	ChatGPT   string    `json:"chatgpt,omitempty"`
+	Claude    string    `json:"claude,omitempty"`
 	Version   string    `json:"version"`
 	StartedAt time.Time `json:"startedAt"`
 	// UptimeSec 和 Uptime 是同一个数，一个给机器一个给人：粘进 issue 里的时候
@@ -407,7 +424,17 @@ func (s *Server) handleDiag(w http.ResponseWriter, r *http.Request) {
 		dev = s.device.Diag()
 	}
 
+	var claudeStatus string
+	if s.claude != nil {
+		claudeStatus = s.claude.Status()
+	}
+	var chatStatus string
+	if s.chatgpt != nil {
+		chatStatus = s.chatgpt.Status()
+	}
 	writeJSON(w, http.StatusOK, diagResponse{
+		ChatGPT:   chatStatus,
+		Claude:    claudeStatus,
 		Version:   s.version,
 		StartedAt: s.startedAt,
 		UptimeSec: uptime.Seconds(),
@@ -431,4 +458,34 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // 不要把底层的英文错误原样甩出去。
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
+}
+
+// Publish 将本机来源和 HTTP 事件计入同一份诊断。
+func (s *Server) Publish(ev core.Event) {
+	s.mu.Lock()
+	s.lastSeen[ev.Source] = ev.At
+	s.mu.Unlock()
+
+	s.agg.Put(ev)
+}
+
+func desktopChatHandler(control DesktopChatControl) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if control == nil {
+			writeError(w, 503, "请使用 macOS 桌面版 tally")
+			return
+		}
+		var req struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&req); err != nil || req.Enabled == nil {
+			writeError(w, 400, "需要 enabled 布尔值")
+			return
+		}
+		if err := control.SetEnabled(*req.Enabled); err != nil {
+			writeError(w, 500, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
 }

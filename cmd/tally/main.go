@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"runtime"
 	"time"
@@ -61,6 +62,19 @@ func main() {
 	// 退出时必须等键盘还原完，否则屏幕会停在「等外部帧」的模式上，是一块黑屏
 	wails.OnShutdown(stop)
 
+	// 只在打开桌面版时安装，tallyd 用于 CI 时不应改开发者的 Codex 配置。
+	cfg, setupErr := config.Load()
+	if setupErr == nil {
+		var present bool
+		present, setupErr = cfg.InstallCodexHooks()
+		if present && setupErr == nil {
+			url += "#codex=ready"
+		}
+	}
+	if setupErr != nil {
+		url += "#codexError=" + neturl.QueryEscape(setupErr.Error())
+	}
+
 	window = wails.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:             "main",
 		Title:            "tally",
@@ -103,7 +117,7 @@ func main() {
 // 端口被占时不直接报错：占着它的多半是一个正在跑的 tallyd。那就只当窗口用，
 // 界面连到那个 tallyd 上——首页是它发的，token 也是它写进去的，所以直接能用。
 func backend() (url string, stop func(), err error) {
-	a, startErr := app.Start(version, frontend.Dist())
+	a, startErr := app.StartDesktop(version, frontend.Dist())
 	if startErr == nil {
 		return a.URL(), a.Stop, nil
 	}

@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"runtime"
 	"sync"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/ZluxYao/tally/internal/render"
 	"github.com/ZluxYao/tally/internal/rules"
 	"github.com/ZluxYao/tally/internal/runner"
+	"github.com/ZluxYao/tally/internal/source/desktopchat"
 )
 
 // retryEvery 是没找到键盘时重新扫描的间隔。
@@ -53,6 +55,13 @@ type App struct {
 // Start 读配置、占端口、起 HTTP 入口，并在后台开始找键盘。
 // web 是界面的静态文件，传 nil 表示不带界面。
 func Start(version string, web fs.FS) (*App, error) {
+	return start(version, web, false)
+}
+
+// StartDesktop 启用桌面专用的状态来源。
+func StartDesktop(version string, web fs.FS) (*App, error) { return start(version, web, true) }
+
+func start(version string, web fs.FS, desktop bool) (*App, error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return nil, err
@@ -99,7 +108,25 @@ func Start(version string, web fs.FS) (*App, error) {
 	if err := a.keys.Start(); err != nil {
 		log.Printf("实体按键不可用: %v", err)
 	}
+	var watches []*desktopchat.Watch
+	var gpt, claude api.DesktopChatControl
+	if desktop && runtime.GOOS == "darwin" {
+		for _, client := range []desktopchat.Client{desktopchat.ChatGPT, desktopchat.Claude} {
+			enabled := cfg.ChatGPT
+			if client == desktopchat.Claude {
+				enabled = cfg.Claude
+			}
+			watch := desktopchat.New(client, enabled, func(on bool) error { return scr.setDesktopChat(client, on) })
+			watches = append(watches, watch)
+			if client == desktopchat.Claude {
+				claude = watch
+			} else {
+				gpt = watch
+			}
+		}
+	}
 	a.srv = api.New(api.Options{
+		Claude: claude, ChatGPT: gpt,
 		Aggregator: agg,
 		Token:      cfg.Token,
 		Version:    version,
@@ -110,6 +137,9 @@ func Start(version string, web fs.FS) (*App, error) {
 		Keys:       a.keys,
 	})
 
+	for _, watch := range watches {
+		a.wg.Go(func() { _ = watch.Run(ctx, a.srv.Publish) })
+	}
 	go func() {
 		// HTTP 入口挂了就没有事件来源了，接着跑只会让人以为一切正常，所以要报出去
 		if err := a.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -283,20 +313,34 @@ func (s *screen) Brightness() uint8 {
 	return s.cfg.Brightness
 }
 
+func (s *screen) setDesktopChat(client desktopchat.Client, on bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.cfg
+	if client == desktopchat.Claude {
+		next.Claude = on
+	} else {
+		next.ChatGPT = on
+	}
+	if err := config.Save(next); err != nil {
+		return err
+	}
+	s.cfg = next
+	return nil
+}
+
 // SetBrightness 实现 api.Screen。
 func (s *screen) SetBrightness(b uint8) error {
 	s.mu.Lock()
 	next := s.cfg
 	next.Brightness = b
 	kb := s.kb
-	s.mu.Unlock()
-
-	// 写盘和写设备都在锁外做：两样都是 I/O，持锁期间界面的每次轮询都会被卡住
+	// 配置是整份替换，和联动开关串行保存，避免一次操作覆盖另一次。
 	if err := config.Save(next); err != nil {
+		s.mu.Unlock()
 		return err
 	}
-	s.mu.Lock()
-	s.cfg.Brightness = b
+	s.cfg = next
 	s.mu.Unlock()
 
 	if kb == nil {

@@ -55,6 +55,8 @@ type RGB struct {
 // 故意不含任何分辨率信息：6x6 点阵、OLED、单颗 RGB 灯拿到的都是同一个 Intent，
 // 各自按自己的能力栅格化。否则第一个接入的设备尺寸会把所有动画锁死。
 type Intent struct {
+	// Blink 表示有其它任务尚待完成，周期性闪烁当前图案。
+	Blink bool
 	// Kind 是要呈现的东西。
 	Kind IntentKind
 	// Color 是主色。设备只能单色或只能亮灭时由渲染层降级处理。

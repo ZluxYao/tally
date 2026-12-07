@@ -35,6 +35,8 @@ type Event struct {
 	At time.Time
 	// TTL 到期后这条事件自动失效，是来源崩掉、hook 没来得及清理时的兜底。
 	TTL time.Duration
+	// AwaitView 表示此完成事件需要用户查看对应任务。
+	AwaitView bool
 	// Progress 仅 KindProgress 有意义，取值 0..1。
 	Progress float64
 	// Data 是附加信息，给 UI 和规则层用。
