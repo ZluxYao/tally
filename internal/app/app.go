@@ -294,6 +294,11 @@ func (s *screen) Preview(in core.Intent) ([]api.Picture, time.Duration) {
 	caps, _ := s.caps()
 	interval := time.Second / previewFPS
 
+	// 逐帧动画按它自己的帧长采样，一帧不多一帧不少
+	if tick := render.Tick(in); tick > 0 {
+		interval = tick
+	}
+
 	loop := render.Loop(in)
 	if loop <= 0 {
 		return []api.Picture{picture(render.Render(in, caps, 0))}, interval

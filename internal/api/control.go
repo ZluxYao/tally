@@ -59,10 +59,20 @@ func (s *Server) handleGetRules(w http.ResponseWriter, r *http.Request) {
 // writeRules 连同可选项一起回：界面的选项由这里决定，
 // 后端加一种效果，界面不用跟着改。
 func (s *Server) writeRules(w http.ResponseWriter) {
+	type animView struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	anims := make([]animView, 0, len(core.Anims))
+	for _, a := range core.Anims {
+		anims = append(anims, animView{ID: a.ID, Name: a.Name})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"kinds":   rules.Kinds,
 		"effects": rules.Effects,
-		"rules":   s.rules.Get(),
+		// 动画库的名字也由后端给：加一个动画，界面不用跟着改
+		"anims": anims,
+		"rules": s.rules.Get(),
 		// 画板要拿预设当起点、也要能「恢复预设」，预设只在 core 里定义一份
 		"grid": core.PatternGrid,
 		"presets": map[string][][2]int{

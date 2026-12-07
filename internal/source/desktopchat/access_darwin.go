@@ -101,7 +101,7 @@ func items(list objc.ID) []objc.ID {
 	return result
 }
 func equal(v objc.ID, s string) bool {
-	return v != 0 && v.Send(objc.RegisterName("isEqualToString:"), str(s)) != 0
+	return v != 0 && same(v, str(s))
 }
 
 func sample(client Client) observation {
@@ -112,7 +112,9 @@ func sample(client Client) observation {
 			release(v)
 		}
 	}()
-	out := observation{tasks: map[string]bool{}, focusKnown: true}
+	out := observation{tasks: map[string]bool{}, badges: map[string]bool{}, badgeDriven: map[string]bool{}}
+	frontPID := frontmostPID()
+	out.focusKnown = frontPID != 0
 	bundle := "com.openai.codex"
 	if client == Claude {
 		bundle = "com.anthropic.claudefordesktop"
@@ -125,7 +127,7 @@ func sample(client Client) observation {
 		// Chromium 按需构建辅助功能树；未开启时窗口只有几个空分组。
 		setAttr(app, str("AXManualAccessibility"), number(1))
 		var focused objc.ID
-		if objc.Send[bool](running, objc.RegisterName("isActive")) {
+		if pid == frontPID {
 			out.focusKnown = false
 			focused = s.attr(app, "AXFocusedWindow")
 		}
@@ -133,7 +135,17 @@ func sample(client Client) observation {
 			s.window(win, pid, &out, focused != 0 && same(win, focused), 0)
 		}
 	}
+	// 采样时可能刚好切换应用；前后台证据不一致时等下一帧。
+	if out.viewed != "" && frontmostPID() != frontPID {
+		out.focusKnown = false
+	}
 	return out
+}
+
+func frontmostPID() int32 {
+	workspace := objc.ID(objc.GetClass("NSWorkspace")).Send(objc.RegisterName("sharedWorkspace"))
+	front := workspace.Send(objc.RegisterName("frontmostApplication"))
+	return int32(front.Send(objc.RegisterName("processIdentifier")))
 }
 
 func (s *scan) window(node objc.ID, pid int32, out *observation, focused bool, depth int) {
@@ -142,7 +154,7 @@ func (s *scan) window(node objc.ID, pid int32, out *observation, focused bool, d
 	}
 	if equal(s.attr(node, "AXRole"), "AXWebArea") {
 		controls := map[string]bool{}
-		selected := s.sidebar(node, pid, out.tasks)
+		selected := s.sidebar(node, pid, out)
 		if s.client == Claude {
 			s.claudeComposers(node, pid, controls)
 		} else {
@@ -239,7 +251,7 @@ func (s *scan) claudeBusy(buttons []objc.ID) bool {
 
 // sidebar 利用客户端暴露的当前行和运行标记，切走后仍可跟踪列在侧栏的任务。
 // 不读取对话正文或标题；两个同名任务由各自的辅助功能对象区分。
-func (s *scan) sidebar(web objc.ID, pid int32, tasks map[string]bool) string {
+func (s *scan) sidebar(web objc.ID, pid int32, out *observation) string {
 	var rows []objc.ID
 	if s.client == Claude {
 		links, _ := s.search(web, "AXLinkSearchKey")
@@ -261,7 +273,8 @@ func (s *scan) sidebar(web objc.ID, pid int32, tasks map[string]bool) string {
 	selected := ""
 	for _, row := range rows {
 		key := fmt.Sprintf("%d-row-%x", pid, hash(row))
-		if equal(s.attr(row, "AXARIACurrent"), "page") {
+		current := equal(s.attr(row, "AXARIACurrent"), "page")
+		if current {
 			selected = key
 		}
 		busy := s.attr(row, "AXElementBusy").Send(objc.RegisterName("boolValue")) != 0
@@ -270,16 +283,38 @@ func (s *scan) sidebar(web objc.ID, pid int32, tasks map[string]bool) string {
 				busy = busy || s.attr(parent, "AXElementBusy").Send(objc.RegisterName("boolValue")) != 0
 			}
 		}
-		for _, child := range items(s.attr(row, "AXChildren")) {
+		children := s.attr(row, "AXChildren")
+		if children == 0 && !busy {
+			// 重绘时 AXChildren 可能读取失败，不能把缺失的状态图标报成一次完成。
+			continue
+		}
+		badge := unreadLabel(s.attr(row, "AXHelp"))
+		for _, child := range items(children) {
+			if unreadLabel(s.attr(child, "AXDescription")) {
+				badge = true
+			}
+			if (s.hasClass(child, "sr-only") || equal(s.attr(child, "AXRole"), "AXStaticText")) && unreadLabel(s.attr(child, "AXValue")) {
+				badge = true
+			}
 			if !equal(s.attr(child, "AXRole"), "AXGroup") {
 				continue
 			}
 			label := s.attr(child, "AXDescription")
-			if equal(label, "处理中") || equal(label, "Working") || equal(label, "In progress") || equal(label, "Running") || equal(label, "进行中") {
+			if equal(label, "处理中") || equal(label, "Working") || equal(label, "In progress") || equal(label, "Running") || equal(label, "进行中") || equal(label, "Needs input") || equal(label, "需要输入") || equal(label, "需要輸入") {
 				busy = true
 			}
 		}
-		tasks[key] = busy || tasks[key]
+		out.tasks[key] = busy || out.tasks[key]
+		if children != 0 {
+			if s.client == ChatGPT && !current {
+				out.badgeDriven[key] = true
+			}
+			out.badges[key] = badge || out.badges[key]
+		}
 	}
 	return selected
+}
+
+func unreadLabel(value objc.ID) bool {
+	return equal(value, "Unread") || equal(value, "Unread updates") || equal(value, "未读") || equal(value, "未读更新") || equal(value, "未讀") || equal(value, "未讀更新")
 }

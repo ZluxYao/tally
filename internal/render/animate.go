@@ -13,6 +13,7 @@ const (
 	spinnerPeriod = 1200 * time.Millisecond
 	drawPeriod    = 600 * time.Millisecond // 图案「一格一格画出来」的总时长
 	breathePeriod = 2400 * time.Millisecond
+	claudePeriod  = 1440 * time.Millisecond // 六帧正播再倒播，每帧 120ms，和 Claude Code 一样
 )
 
 // drawHold 是图案画完之后，预览里停多久再从头画。
@@ -26,10 +27,34 @@ func Loop(in core.Intent) time.Duration {
 		return pick(in.Period, spinnerPeriod)
 	case core.IntentBreathe:
 		return pick(in.Period, breathePeriod)
+	case core.IntentClaude:
+		return pick(in.Period, claudePeriod)
 	case core.IntentCheck, core.IntentCross, core.IntentPattern:
 		return pick(in.Period, drawPeriod) + drawHold
+	case core.IntentAnim:
+		a, ok := core.FindAnim(in.Anim)
+		if !ok {
+			return 0
+		}
+		if a.Once {
+			return animPeriod(in, a) + drawHold
+		}
+		return animPeriod(in, a)
 	}
 	return 0
+}
+
+// Tick 返回逐帧动画每帧停留多久，不是逐帧动画时返回 0。给预览用：
+// 预览按固定帧率采样的话，采样间隔和帧长对不上，有的帧会被整个跳过去。
+func Tick(in core.Intent) time.Duration {
+	if in.Kind != core.IntentAnim {
+		return 0
+	}
+	a, ok := core.FindAnim(in.Anim)
+	if !ok || len(a.Frames) == 0 {
+		return 0
+	}
+	return animPeriod(in, a) / time.Duration(len(a.Frames))
 }
 
 // spinnerTail 是拖尾长度，含头部那一格。
@@ -45,7 +70,7 @@ func Render(in core.Intent, caps device.Caps, elapsed time.Duration) device.Fram
 	// 单颗 RGB 灯这类设备全靠这一段才接得进来。
 	if caps.Width*caps.Height < 4 {
 		switch in.Kind {
-		case core.IntentSpinner, core.IntentProgress:
+		case core.IntentSpinner, core.IntentProgress, core.IntentClaude, core.IntentAnim:
 			in.Kind = core.IntentBreathe
 		case core.IntentCheck, core.IntentCross, core.IntentPattern:
 			in.Kind = core.IntentSolid
@@ -73,6 +98,12 @@ func Render(in core.Intent, caps device.Caps, elapsed time.Duration) device.Fram
 
 	case core.IntentSpinner:
 		spinner(f, in, elapsed)
+
+	case core.IntentClaude:
+		claude(f, in, elapsed)
+
+	case core.IntentAnim:
+		anim(f, in, elapsed)
 
 	case core.IntentCheck, core.IntentCross, core.IntentPattern:
 		frac := drawFrac(elapsed, pick(in.Period, drawPeriod))
@@ -112,6 +143,51 @@ func spinner(f device.Frame, in core.Intent, elapsed time.Duration) {
 		k := 1 - float64(i)/float64(spinnerTail) // 头部最亮，往后依次压暗
 		idx := ((head-i)%len(ring) + len(ring)) % len(ring)
 		Set(f, ring[idx][0], ring[idx][1], Scale(in.Color, k))
+	}
+}
+
+// claude 按 Claude Code 的顺序播放星芒：六帧正着一遍再倒着一遍（两头各停两拍），
+// 和它源码里 [...frames, ...frames.reverse()] 的写法一致。
+func claude(f device.Frame, in core.Intent, elapsed time.Duration) {
+	n := len(core.ClaudeFrames)
+	i := int(phase(elapsed, pick(in.Period, claudePeriod))*float64(2*n)) % (2 * n)
+	if i >= n {
+		i = 2*n - 1 - i
+	}
+	Pattern(f, core.ClaudeFrames[i], 1, in.Color)
+}
+
+// animPeriod 是动画库里一个动画播一遍的时长。
+func animPeriod(in core.Intent, a core.Anim) time.Duration {
+	return pick(in.Period, a.Frame*time.Duration(len(a.Frames)))
+}
+
+// anim 播放动画库里的逐帧动画：按时间挑一帧，把它的亮度乘到主色上。
+func anim(f device.Frame, in core.Intent, elapsed time.Duration) {
+	a, ok := core.FindAnim(in.Anim)
+	n := len(a.Frames)
+	if !ok || n == 0 {
+		return
+	}
+	var i int
+	switch {
+	case a.Once && in.Blink:
+		// 和对号一样：闪的时候直接给画完的样子，不然每次亮起来都在重播
+		i = n - 1
+	case a.Once:
+		i = min(int(drawFrac(elapsed, animPeriod(in, a))*float64(n)), n-1)
+	default:
+		i = int(phase(elapsed, animPeriod(in, a))*float64(n)) % n
+	}
+	// 帧是 6x6 的，别的尺寸取最近的那一格：亮度图没法像图案那样只挪几个点
+	g := a.Frames[i]
+	for y := 0; y < f.H; y++ {
+		for x := 0; x < f.W; x++ {
+			v := g[(y*core.PatternGrid/f.H)*core.PatternGrid+x*core.PatternGrid/f.W]
+			if v > 0 {
+				Set(f, x, y, Scale(in.Color, float64(v)/255))
+			}
+		}
 	}
 }
 

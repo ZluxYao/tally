@@ -117,52 +117,96 @@ type observation struct {
 	tasks      map[string]bool
 	viewed     string
 	focusKnown bool
+	// badges 只含成功读取了侧栏标记的行；行消失和标记消失是两回事。
+	badges map[string]bool
+	// badgeDriven 是 ChatGPT 已读到状态的非当前侧栏行。「最近」也会列出项目中的任务，
+	// 它的转圈可能先消失，只有客户端的未读标记能在这条后台行上确认完成提醒。
+	badgeDriven map[string]bool
 }
 type activity struct {
-	running map[string]bool
-	unread  map[string]time.Time
-	viewed  string
+	running      map[string]time.Time
+	pendingBadge map[string]time.Time
+	unread       map[string]time.Time
+	marked       map[string]bool
 }
 
-func newActivity() activity { return activity{unread: make(map[string]time.Time)} }
+func newActivity() activity {
+	return activity{
+		running:      make(map[string]time.Time),
+		pendingBadge: make(map[string]time.Time),
+		unread:       make(map[string]time.Time),
+		marked:       make(map[string]bool),
+	}
+}
 
 func (a *activity) reset(id string, emit source.Emit) {
 	for key := range a.unread {
 		emit(core.Event{Source: id, Key: key, Kind: core.KindIdle, TTL: 5 * time.Second, At: time.Now()})
 	}
 	clear(a.unread)
+	clear(a.marked)
+	clear(a.pendingBadge)
 	a.update(id, observation{focusKnown: true}, time.Now(), emit)
 }
 
 func (a *activity) update(id string, s observation, now time.Time, emit source.Emit) {
 	send := func(key string, kind core.Kind, at time.Time, unread bool) {
-		// 未读由来源续期，保留完成时间让闪烁相位连续；来源停止后仍有 TTL 兜底。
+		// 续期保留原始状态开始时间，否则每秒采样都会把转圈或闪烁拨回开头。
 		emit(core.Event{Source: id, Key: key, Kind: kind, At: at, TTL: now.Sub(at) + 5*time.Second, AwaitView: unread})
 	}
 	for key, busy := range s.tasks {
+		start, running := a.running[key]
 		if busy {
+			if !running {
+				start = now
+				a.running[key] = start
+			}
 			delete(a.unread, key)
-			send(key, core.KindBusy, now, false)
-		} else if a.running[key] {
-			a.unread[key] = now
+			delete(a.marked, key)
+			delete(a.pendingBadge, key)
+			send(key, core.KindBusy, start, false)
+			continue
+		}
+		if running {
+			delete(a.running, key)
+			if s.badgeDriven[key] {
+				a.pendingBadge[key] = now
+				send(key, core.KindIdle, now, false)
+			} else {
+				a.unread[key] = now
+			}
 		}
 	}
-	for key, busy := range a.running {
-		if _, exists := s.tasks[key]; busy && !exists {
+	for key := range a.running {
+		if _, exists := s.tasks[key]; !exists {
+			delete(a.running, key)
 			send(key, core.KindIdle, now, false)
 		}
 	}
-	if key := s.viewed; s.focusKnown && key != "" && key != a.viewed {
-		if _, unread := a.unread[key]; unread {
-			delete(a.unread, key)
-			send(key, core.KindIdle, now, false)
+	for key, at := range a.pendingBadge {
+		_, present := s.tasks[key]
+		switch {
+		case !present || (s.focusKnown && s.viewed == key):
+			delete(a.pendingBadge, key)
+		case s.badges[key]:
+			a.unread[key] = at
+			delete(a.pendingBadge, key)
 		}
 	}
 	for key, at := range a.unread {
+		badge, observed := s.badges[key]
+		// 快速切过对话时两次采样都可能错过焦点。只有见过该条未读标记，
+		// 再明确读到标记消失，才能用客户端自己的已读状态确认。
+		wasRead := observed && !badge && a.marked[key]
+		if s.focusKnown && key == s.viewed || wasRead {
+			delete(a.unread, key)
+			delete(a.marked, key)
+			send(key, core.KindIdle, now, false)
+			continue
+		}
+		if badge {
+			a.marked[key] = true
+		}
 		send(key, core.KindDone, at, true)
-	}
-	a.running = s.tasks
-	if s.focusKnown {
-		a.viewed = s.viewed
 	}
 }

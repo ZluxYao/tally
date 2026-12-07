@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, token, type ChatStatus, type Cell, type Diag, type Frame, type Preview, type Rule, type RulesDoc } from './api'
+import { api, token, type Anim, type ChatStatus, type Cell, type Diag, type Frame, type Preview, type Rule, type RulesDoc } from './api'
 import { Matrix } from './Matrix'
 import { PatternEditor } from './PatternEditor'
 import { Keys } from './Keys'
@@ -7,6 +7,7 @@ import { Keys } from './Keys'
 const STATE_TEXT: Record<string, string> = {
   idle: '空闲',
   busy: '正在干活',
+  busy_claude: '只有 Claude 在干活',
   waiting: '等你回话',
   done: '干完了',
   failed: '出错了',
@@ -15,6 +16,8 @@ const STATE_TEXT: Record<string, string> = {
 
 const EFFECT_TEXT: Record<string, string> = {
   spinner: '转圈',
+  claude: 'Claude 星号',
+  anim: '动画库',
   breathe: '呼吸',
   check: '对号',
   cross: '叉号',
@@ -132,6 +135,7 @@ export function App() {
                 kind={k}
                 rule={doc.rules[k]}
                 effects={doc.effects}
+                anims={doc.anims ?? []}
                 grid={doc.grid}
                 presets={doc.presets}
                 onChange={(r) => saveRule(k, r)}
@@ -193,6 +197,7 @@ function RuleRow(p: {
   kind: string
   rule: Rule
   effects: string[]
+  anims: Anim[]
   grid: number
   presets: Record<string, Cell[]>
   onChange: (r: Rule) => void
@@ -208,6 +213,8 @@ function RuleRow(p: {
   const pickEffect = (effect: string) => {
     const next: Rule = { effect, color: rule.color, period_ms: rule.period_ms }
     if (effect === 'pattern') next.cells = rule.cells?.length ? rule.cells : p.presets.check
+    // 动画库必须指明是哪一个，后端不收空的；先给第一个，用户再换
+    if (effect === 'anim') next.anim = rule.anim ?? p.anims[0]?.id
     p.onChange(next)
   }
   // 拖动取色器时每一帧都会触发 change，先改本地、停手后再保存
@@ -237,6 +244,20 @@ function RuleRow(p: {
           </option>
         ))}
       </select>
+      {rule.effect === 'anim' && (
+        <select
+          aria-label={`${STATE_TEXT[kind]}用哪个动画`}
+          className="rounded-lg border border-line bg-white px-2 py-1.5"
+          value={rule.anim ?? ''}
+          onChange={(e) => p.onChange({ ...rule, anim: e.target.value })}
+        >
+          {p.anims.map((a) => (
+            <option key={a.id} value={a.id}>
+              {a.name}
+            </option>
+          ))}
+        </select>
+      )}
       <input
         type="color"
         aria-label={`${STATE_TEXT[kind]}的颜色`}
@@ -286,7 +307,7 @@ function MiniPreview({ rule }: { rule: Rule }) {
       alive = false
     }
     // 只在规则内容变化时重新取：rule 每次渲染都是新对象，直接放进依赖会无限请求
-  }, [rule.effect, rule.color, rule.period_ms, JSON.stringify(rule.cells)])
+  }, [rule.effect, rule.color, rule.period_ms, rule.anim, JSON.stringify(rule.cells)])
   useEffect(() => {
     if (!pv || pv.frames.length < 2) return
     // 用户要求减少动效时停在最后一帧（对号画完的样子）

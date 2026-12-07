@@ -52,11 +52,20 @@ export interface Rule {
   period_ms?: number
   /** 自己画的图案；对号、叉号不带时用预设 */
   cells?: Cell[]
+  /** 效果是 anim 时选的是动画库里的哪一个 */
+  anim?: string
+}
+
+/** 动画库里的一个动画。名字由后端给，界面不维护这张表。 */
+export interface Anim {
+  id: string
+  name: string
 }
 
 export interface RulesDoc {
   kinds: string[]
   effects: string[]
+  anims: Anim[]
   rules: Record<string, Rule>
   /** 画板边长 */
   grid: number

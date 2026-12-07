@@ -21,19 +21,30 @@ var (
 	colorWaiting = core.RGB{R: 0xff, G: 0xa0, B: 0x00} // 琥珀
 	colorDone    = core.RGB{R: 0x00, G: 0xff, B: 0x78} // 绿
 	colorFailed  = core.RGB{R: 0xff, G: 0x28, B: 0x28} // 红
+	// Claude 的品牌色是 #d97757，偏粉；LED 上淡色会发白，这里取更饱和的同色相
+	colorClaude = core.RGB{R: 0xff, G: 0x60, B: 0x30}
 )
+
+// KindBusyClaude 是「在忙的只有 Claude」，只存在于规则层，source 不会发它。
+//
+// 放在规则层而不是让 source 发一种新事件：「是不是只有 Claude」要看所有来源，
+// 单个 source 回答不了；而且这本质上是「在忙长什么样」的选择，正是这一层的事。
+const KindBusyClaude core.Kind = "busy_claude"
+
+// claudeSources 是算作 Claude 的来源 id：Claude Code 的 hook 和 Claude 桌面联动。
+var claudeSources = []string{"claude-code", "claude"}
 
 // Kinds 是可以配置显示方式的状态，顺序就是界面上的排列顺序。
 //
 // 不含 idle：空闲永远是不显示。让它可配置只会多出一种
 // 「我把空闲配成了常亮，然后以为程序卡在某个状态上」的困惑。
 var Kinds = []core.Kind{
-	core.KindBusy, core.KindWaiting, core.KindDone, core.KindFailed, core.KindProgress,
+	core.KindBusy, KindBusyClaude, core.KindWaiting, core.KindDone, core.KindFailed, core.KindProgress,
 }
 
 // Effects 是可选的显示效果，顺序就是界面上的排列顺序。
 var Effects = []core.IntentKind{
-	core.IntentSpinner, core.IntentBreathe, core.IntentCheck, core.IntentCross,
+	core.IntentSpinner, core.IntentClaude, core.IntentAnim, core.IntentBreathe, core.IntentCheck, core.IntentCross,
 	core.IntentPattern, core.IntentProgress, core.IntentSolid, core.IntentOff,
 }
 
@@ -52,8 +63,10 @@ type Set struct {
 // Default 返回开箱预设。
 func Default() Set {
 	return Set{ByKind: map[core.Kind]core.Intent{
-		core.KindIdle:     {Kind: core.IntentOff},
-		core.KindBusy:     {Kind: core.IntentSpinner, Color: colorBusy},
+		core.KindIdle: {Kind: core.IntentOff},
+		core.KindBusy: {Kind: core.IntentSpinner, Color: colorBusy},
+		// 用户看过各个版本后挑的是「书写」这一个：星芒的射线一直在伸缩，最像在干活
+		KindBusyClaude:    {Kind: core.IntentAnim, Anim: "spark_writing", Color: colorClaude},
 		core.KindWaiting:  {Kind: core.IntentBreathe, Color: colorWaiting},
 		core.KindDone:     {Kind: core.IntentCheck, Color: colorDone},
 		core.KindFailed:   {Kind: core.IntentCross, Color: colorFailed},
@@ -63,7 +76,11 @@ func Default() Set {
 
 // Intent 算出某个聚合状态该显示什么。
 func (s Set) Intent(a core.Aggregate) core.Intent {
-	in, ok := s.ByKind[a.Kind]
+	kind := a.Kind
+	if kind == core.KindBusy && onlyClaude(a.Events) {
+		kind = KindBusyClaude
+	}
+	in, ok := s.ByKind[kind]
 	if !ok {
 		return core.Intent{Kind: core.IntentOff}
 	}
@@ -71,6 +88,24 @@ func (s Set) Intent(a core.Aggregate) core.Intent {
 	in.Progress = a.Progress
 	in.Blink = a.Unread > 0 && a.Outstanding > 0
 	return in
+}
+
+// onlyClaude 报告正在干活的是不是全都是 Claude。
+//
+// 只看 busy 和 progress：主状态是 busy 时不可能有 waiting / failed（它们优先级更高）；
+// done 是干完了的，别家刚干完不妨碍「现在只有 Claude 在跑」。
+func onlyClaude(events []core.Event) bool {
+	any := false
+	for _, e := range events {
+		if e.Kind != core.KindBusy && e.Kind != core.KindProgress {
+			continue
+		}
+		if !slices.Contains(claudeSources, e.Source) {
+			return false
+		}
+		any = true
+	}
+	return any
 }
 
 // rule 是一条规则落盘和过 HTTP 时的形状。
@@ -82,6 +117,8 @@ type rule struct {
 	Color    string   `json:"color"`
 	PeriodMs int64    `json:"period_ms,omitempty"`
 	Cells    [][2]int `json:"cells,omitempty"`
+	// Anim 只有效果是 anim 时才有，值是动画库里的 ID。
+	Anim string `json:"anim,omitempty"`
 }
 
 // MarshalJSON 把规则写成 {"busy": {"effect": "spinner", "color": "#008cff"}, ...}。
@@ -97,6 +134,7 @@ func (s Set) MarshalJSON() ([]byte, error) {
 			Color:    fmt.Sprintf("#%02x%02x%02x", in.Color.R, in.Color.G, in.Color.B),
 			PeriodMs: in.Period.Milliseconds(),
 			Cells:    in.Cells,
+			Anim:     in.Anim,
 		}
 	}
 	return json.Marshal(out)
@@ -135,7 +173,15 @@ func (s *Set) UnmarshalJSON(data []byte) error {
 		if err != nil {
 			return fmt.Errorf("状态 %s 的图案不对: %w", name, err)
 		}
-		out.ByKind[kind] = core.Intent{Kind: effect, Color: color, Period: period, Cells: cells}
+		// 别的效果带了 anim 就丢掉，理由和 cells 一样：界面切换效果时可能顺手带过来
+		anim := ""
+		if effect == core.IntentAnim {
+			if _, ok := core.FindAnim(r.Anim); !ok {
+				return fmt.Errorf("状态 %s 选的动画 %q 不在动画库里，可选的是 %v", name, r.Anim, animIDs())
+			}
+			anim = r.Anim
+		}
+		out.ByKind[kind] = core.Intent{Kind: effect, Color: color, Period: period, Cells: cells, Anim: anim}
 	}
 	*s = out
 	return nil
@@ -167,6 +213,15 @@ func checkCells(effect core.IntentKind, cells [][2]int) ([][2]int, error) {
 		seen[c] = true
 	}
 	return cells, nil
+}
+
+// animIDs 列出动画库里所有动画的 ID，给报错用。
+func animIDs() []string {
+	out := make([]string, 0, len(core.Anims))
+	for _, a := range core.Anims {
+		out = append(out, a.ID)
+	}
+	return out
 }
 
 // parseColor 解析 #rrggbb。

@@ -24,6 +24,8 @@ func TestSetJSON(t *testing.T) {
 		{"周期填成负数被拒", `{"busy":{"effect":"spinner","color":"#ffffff","period_ms":-1}}`, "周期"},
 		{"自己画却一格没点被拒", `{"busy":{"effect":"pattern","color":"#ffffff"}}`, "至少要点亮一格"},
 		{"格子画出画板被拒", `{"busy":{"effect":"pattern","color":"#ffffff","cells":[[6,0]]}}`, "超出"},
+		{"动画库里没有的动画被拒", `{"busy":{"effect":"anim","color":"#ffffff","anim":"nope"}}`, "不在动画库里"},
+		{"选了动画库却没说哪一个被拒", `{"busy":{"effect":"anim","color":"#ffffff"}}`, "不在动画库里"},
 		{"同一格点两次被拒", `{"busy":{"effect":"pattern","color":"#ffffff","cells":[[1,1],[1,1]]}}`, "两次"},
 	}
 	for _, c := range cases {
@@ -82,4 +84,47 @@ func TestStore(t *testing.T) {
 			t.Fatalf("没存成功屏幕就不该变，实际 %s", got)
 		}
 	})
+}
+
+func TestOnlyClaudeBusyUsesClaudeEffect(t *testing.T) {
+	s := Default()
+	busy := func(src string) core.Event { return core.Event{Source: src, Kind: core.KindBusy} }
+	cases := []struct {
+		name   string
+		events []core.Event
+		want   core.IntentKind
+	}{
+		{"只有 Claude Code 在忙", []core.Event{busy("claude-code")}, core.IntentAnim},
+		{"Claude Code 和 Claude 桌面一起忙", []core.Event{busy("claude-code"), busy("claude")}, core.IntentAnim},
+		{"Codex 也在忙就用普通转圈", []core.Event{busy("claude-code"), busy("codex")}, core.IntentSpinner},
+		{"别家只是干完了不算", []core.Event{busy("claude-code"), {Source: "codex", Kind: core.KindDone}}, core.IntentAnim},
+		{"只有别家在忙", []core.Event{busy("codex")}, core.IntentSpinner},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := s.Intent(core.Aggregate{Kind: core.KindBusy, Events: c.events}).Kind
+			if got != c.want {
+				t.Fatalf("效果 = %s，期望 %s", got, c.want)
+			}
+		})
+	}
+}
+
+func TestAnimRuleRoundTrip(t *testing.T) {
+	var s Set
+	if err := json.Unmarshal([]byte(`{"done":{"effect":"anim","color":"#00ff78","anim":"spark_entrance"},"busy":{"effect":"spinner","color":"#008cff","anim":"spark_writing"}}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ByKind[core.KindDone]; got.Kind != core.IntentAnim || got.Anim != "spark_entrance" {
+		t.Fatalf("done = %+v", got)
+	}
+	// 别的效果顺手带过来的 anim 要丢掉，不然换回动画库时会冒出一个没选过的动画
+	if got := s.ByKind[core.KindBusy].Anim; got != "" {
+		t.Fatalf("转圈不该带着 anim=%q", got)
+	}
+	raw, _ := json.Marshal(s)
+	var back Set
+	if err := json.Unmarshal(raw, &back); err != nil || back.ByKind[core.KindDone].Anim != "spark_entrance" {
+		t.Fatalf("往返后不一致: %v %s", err, raw)
+	}
 }
