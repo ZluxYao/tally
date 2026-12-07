@@ -254,6 +254,9 @@ type Service struct {
 	events chan event
 	stop   func()
 	done   chan struct{}
+
+	// presses 是「按下才亮」的背光效果要的数据，见 pressed.go
+	presses presses
 }
 
 type keyState struct {
@@ -296,7 +299,7 @@ func (s *Service) shouldSwallow(key string) bool {
 // 按键不可用不影响 tally 的其它功能，调用方不该因此退出。
 func (s *Service) Start() error {
 	events := make(chan event, eventBuffer)
-	stop, err := listen(events, s.shouldSwallow)
+	stop, err := listen(events, s.shouldSwallow, s.presses.note)
 	if err != nil {
 		s.mu.Lock()
 		s.reason = err.Error()

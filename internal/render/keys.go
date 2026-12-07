@@ -270,6 +270,9 @@ func RenderSurface(look core.Look, s device.Surface, elapsed time.Duration) devi
 	if look.Keys.Kind == core.IntentFollow {
 		return follow(Render(look.Matrix, followCaps, elapsed), s.Keys)
 	}
+	if look.Keys.Kind == core.IntentReactive {
+		return reactive(look.Keys, s, elapsed)
+	}
 	if look.Keys.Kind == core.IntentPick {
 		return picked(look.Keys, s, elapsed)
 	}
@@ -335,8 +338,78 @@ func keysLoop(in core.Intent) time.Duration {
 			return 0
 		}
 		return pick(in.FrameDur, core.DefaultFrameDur) * time.Duration(len(in.Steps))
+	case core.IntentReactive:
+		return reactDemoLoop // 只有预览用得上：真机上亮什么看手指，没有周期
 	case core.IntentFollow:
 		return 0 // 跟着点阵走，周期由点阵那一半给
 	}
 	return Loop(in)
+}
+
+// reactFade 是「按下才亮」松开后默认多久暗到底。
+const reactFade = 400 * time.Millisecond
+
+// 预览里没有手指可跟，放一段演示：依次敲这几个键。
+var reactDemoKeys = []string{"t", "a", "l", "l", "y"}
+
+const (
+	reactDemoStep = 280 * time.Millisecond
+	reactDemoHold = 120 * time.Millisecond
+	reactDemoLoop = 2200 * time.Millisecond
+)
+
+// ReactFade 返回这个「按下才亮」效果松开后多久暗到底。
+func ReactFade(in core.Intent) time.Duration { return pick(in.Period, reactFade) }
+
+// WithPressed 给「按下才亮」的背光填上此刻按着哪些键；别的效果原样返回。
+// 渲染循环和界面上的镜像都从这里过，两边看到的才一样。
+// pressed 为 nil（这个进程没有按键监听）时填空表：真机上不能出现预览用的演示。
+func WithPressed(look core.Look, pressed func(now time.Time, fade time.Duration) map[string]float64, now time.Time) core.Look {
+	if look.Keys.Kind != core.IntentReactive {
+		return look
+	}
+	var m map[string]float64
+	if pressed != nil {
+		m = pressed(now, ReactFade(look.Keys))
+	}
+	if m == nil {
+		m = map[string]float64{}
+	}
+	look.Keys.Pressed = m
+	return look
+}
+
+// reactive 画「按下才亮」：Pressed 里有的键按它的亮度亮，别的灭。
+func reactive(in core.Intent, s device.Surface, elapsed time.Duration) device.Frame {
+	f := device.Frame{W: len(s.Keys), H: 1, Pix: make([]core.RGB, len(s.Keys))}
+	lit := in.Pressed
+	if lit == nil {
+		lit = reactDemo(elapsed, ReactFade(in))
+	}
+	for i, name := range s.Names {
+		if v := lit[name]; i < len(f.Pix) && name != "" && v > 0 {
+			f.Pix[i] = Scale(in.Color, math.Min(v, 1))
+		}
+	}
+	return f
+}
+
+// reactDemo 算演示里此刻各个键多亮。
+func reactDemo(elapsed, fade time.Duration) map[string]float64 {
+	t := elapsed % reactDemoLoop
+	out := map[string]float64{}
+	for i, k := range reactDemoKeys {
+		d := t - time.Duration(i)*reactDemoStep
+		if d < 0 {
+			continue
+		}
+		v := 0.0
+		if d < reactDemoHold {
+			v = 1
+		} else if d-reactDemoHold < fade {
+			v = 1 - float64(d-reactDemoHold)/float64(fade)
+		}
+		out[k] = max(out[k], v)
+	}
+	return out
 }

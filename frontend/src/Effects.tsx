@@ -10,6 +10,7 @@ import {
 } from "./api";
 import { Library, NameInput, copyName, newId } from "./Library";
 import { FrameCode } from "./FrameCode";
+import { KeysCode } from "./KeysCode";
 import { FrameEditor, blankFrame } from "./FrameEditor";
 import { DemoButton, KbPreview, MatrixPreview } from "./Preview";
 import { BTN, EFFECT_TEXT, SELECT } from "./text";
@@ -474,6 +475,8 @@ function ColorPeriod(p: {
   period: number;
   showColor: boolean;
   showPeriod: boolean;
+  /** 速度那一栏叫什么，不给就是「一圈多久」 */
+  periodLabel?: string;
   onColor: (c: string) => void;
   onPeriod: (v: number) => void;
 }) {
@@ -494,9 +497,13 @@ function ColorPeriod(p: {
       {p.showPeriod && (
         <label className="grid gap-1 text-sm">
           <span className="flex justify-between text-dim">
-            <span>一圈多久</span>
+            <span>{p.periodLabel ?? "一圈多久"}</span>
             <span className="tabular-nums">
-              {p.period ? `${(p.period / 1000).toFixed(1)} 秒` : "默认速度"}
+              {p.period
+                ? `${(p.period / 1000).toFixed(1)} 秒`
+                : p.periodLabel
+                  ? "默认"
+                  : "默认速度"}
             </span>
           </span>
           <input
@@ -667,6 +674,7 @@ function KeysEditor(p: {
   const follow = item.effect === "follow";
   const borrowed = follow ? (doc.matrix[0] ?? null) : null;
   const picking = item.effect === "pick";
+  const reacting = item.effect === "react";
   const steps = item.steps?.length ? item.steps : [[]];
   const cur = Math.min(at, steps.length - 1);
   const lit = steps[cur];
@@ -741,6 +749,7 @@ function KeysEditor(p: {
                 !follow &&
                 !picking
               }
+              periodLabel={reacting ? "松开后多久暗下去" : undefined}
               onColor={(c) => {
                 setColor(c);
                 later({ ...local, color: c });
@@ -792,6 +801,13 @@ function KeysEditor(p: {
             {borrowed
               ? `这里先借「${borrowed.name}」预览。`
               : "点阵效果库是空的，预览不出来。"}
+          </p>
+        )}
+        {reacting && (
+          <p className="text-sm text-dim">
+            按下才亮：哪个键按下去哪个键亮，松开就暗下去。下面的预览是一段演示（没有手指可跟）；
+            放到键盘上以后跟着你真实的按键走。tally 只在这个效果正在显示时才看按键，
+            只记「现在按着没有」，不保存、不记录你敲了什么。目前只有 Windows 上有效。
           </p>
         )}
         {picking && (
@@ -866,6 +882,17 @@ function KeysEditor(p: {
           <DemoButton target={{ keys: item.id }} onError={p.onError} />
           <span className="text-xs text-dim">预览 · 和键盘上画的是同一份</span>
         </div>
+        {/* 换一项时按 id 重建，文本框里才是这一项的代码 */}
+        <KeysCode
+          key={item.id}
+          item={local}
+          effects={doc.keys_effects}
+          keyIds={p.profile?.keys.map((k) => k.id) ?? []}
+          onApply={(k) => {
+            setAt(0);
+            p.onChange({ id: item.id, name: item.name, ...k });
+          }}
+        />
       </div>
     </section>
   );

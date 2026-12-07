@@ -56,6 +56,9 @@ type Options struct {
 	// （写在键盘文件里，驱动不认配列）。每一帧都问一次：用户校准完灯号立刻生效。
 	// 为 nil 时原样用驱动报的面。
 	Place func(device.Surface) device.Surface
+	// Pressed 报告此刻各个键该多亮，「按下才亮」的背光效果每一帧问一次。
+	// 为 nil 时那个效果一个键都不亮。
+	Pressed func(now time.Time, fade time.Duration) map[string]float64
 }
 
 // Stats 是渲染循环的运行计数，给诊断端点用。
@@ -234,6 +237,7 @@ func (r *Runner) verify(ctx context.Context) {
 func (r *Runner) step(ctx context.Context, now time.Time) {
 	agg := r.agg.Snapshot(now)
 	look, since := r.opt.Rules.Resolve(agg, now)
+	look = render.WithPressed(look, r.opt.Pressed, now)
 
 	// 动画相位从「这个状态开始的那一刻」算起，而不是从进程启动算起。
 	// 这样状态一变成 done，对号就是从头一笔笔画出来的，不会上来就是半截定格的样子。

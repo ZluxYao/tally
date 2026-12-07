@@ -47,6 +47,9 @@ const (
 	IntentFollow IntentKind = "follow"
 	// IntentPick 自己选键：按 Intent.Steps 一步一步点亮列到的键。背光版的逐帧动画。
 	IntentPick IntentKind = "pick"
+	// IntentReactive 按下才亮：哪个键按着哪个键亮，松开后在 Period 时间里暗下去（0 用默认值）。
+	// 按着哪些键是运行时的事，由上层每一帧填进 Intent.Pressed。
+	IntentReactive IntentKind = "react"
 )
 
 // PatternGrid 是图案的设计网格边长。
@@ -153,6 +156,10 @@ type Intent struct {
 	// Width 是按位置算的背光效果的宽度，占整板宽度的比例：流光是光头多宽，
 	// 明暗波和彩虹是一个波长多宽。0 表示用默认值。
 	Width float64
+	// Pressed 是此刻各个键该多亮（键的 id → 0..1），只有 IntentReactive 用它。
+	// 和 Progress 一样是运行时数据，不在规则里：渲染循环每一帧现填。
+	// nil 表示没人填（界面上的预览），渲染层这时放一段演示；真的没键按着要填空表而不是 nil。
+	Pressed map[string]float64
 	// Text 只有支持文字的设备才会用到。
 	Text string
 }

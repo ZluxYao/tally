@@ -30,6 +30,7 @@ export const EFFECT_TEXT: Record<string, string> = {
   rainbow: "彩虹",
   follow: "跟随点阵",
   pick: "自己选键",
+  react: "按下才亮",
 };
 
 export function ago(iso: string | null | undefined): string {

@@ -137,6 +137,7 @@ func start(version string, web fs.FS, desktop bool) (*App, error) {
 		failed: make(chan error, 1),
 		keys:   keys.New(bindings, config.SaveKeys),
 	}
+	scr.pressed = a.keys.Pressed
 	// 按键监听起不来（比如在还没实现的系统上）不影响屏幕，原因留给界面显示
 	if err := a.keys.Start(); err != nil {
 		log.Printf("实体按键不可用: %v", err)
@@ -246,7 +247,7 @@ func drive(ctx context.Context, reg *device.Registry, agg *core.Aggregator, vaul
 		}
 
 		log.Printf("已接管键盘（驱动 %s）", name)
-		r := runner.New(agg, kb, runner.Options{Rules: store, Place: scr.place})
+		r := runner.New(agg, kb, runner.Options{Rules: store, Place: scr.place, Pressed: scr.pressed})
 		scr.attach(kb, r, name)
 		// 先让新设备完成握手。点到鼠标接收器等只能预览的设备时，原键盘继续显示。
 		runCtx, stop := context.WithCancel(ctx)
@@ -334,6 +335,8 @@ type screen struct {
 	driver    string
 	selection chan struct{}
 	waiting   error
+	// pressed 是按键监听那边的「此刻按着哪些键」，给「按下才亮」的背光用；没有监听时是 nil。
+	pressed func(now time.Time, fade time.Duration) map[string]float64
 }
 
 func (s *screen) attach(kb device.Sink, r *runner.Runner, driver string) {
@@ -676,6 +679,7 @@ func (s *screen) Render(p layout.Profile, held bool, now time.Time) map[string]a
 	if !since.IsZero() {
 		elapsed = now.Sub(since)
 	}
+	look = render.WithPressed(look, s.pressed, now)
 	out := map[string]api.Picture{}
 	for _, sf := range s.surfaces(p, held) {
 		out[sf.ID] = picture(render.RenderSurface(look, sf, elapsed))

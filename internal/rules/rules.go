@@ -62,7 +62,7 @@ var matrixInput = []core.IntentKind{
 // KeysEffects 是背光效果库里可选的效果，顺序就是界面上的排列顺序。
 var KeysEffects = []core.IntentKind{
 	core.IntentSweep, core.IntentFill, core.IntentBurst, core.IntentBreathe, core.IntentWave, core.IntentRainbow,
-	core.IntentFollow, core.IntentPick, core.IntentProgress, core.IntentSolid, core.IntentOff,
+	core.IntentFollow, core.IntentPick, core.IntentReactive, core.IntentProgress, core.IntentSolid, core.IntentOff,
 }
 
 const (
@@ -123,7 +123,7 @@ type Set struct {
 
 // builtinLevel 是当前的内置预设批次。第 1 批是旧的六个状态，第 2 批加了问号、声波、扫描。
 // 以后再加内置预设就加一批，老用户的库里会自动多出来，他们删掉的不会再回来。
-const builtinLevel = 3
+const builtinLevel = 4
 
 // questionCells 是问号，顺序就是笔顺：从左上的钩起笔，绕过顶，斜着收到中间，最后点一点。
 var questionCells = [][2]int{{1, 1}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {4, 1}, {3, 2}, {2, 3}, {2, 5}}
@@ -183,13 +183,18 @@ func (s *Set) Seed() {
 		// 待机：给「默认场景」用的。只进库，不替用户设成默认——什么都没触发时要不要亮，是用户的事
 		{3, "idle", "待机", idleFrames(),
 			core.Intent{Kind: core.IntentBreathe, Color: colorIdleKeys, Period: 5 * time.Second}},
+		// 按下才亮：点阵那一半留空（熄灭），所以没有 m-press。同样只进库，用不用是用户的事
+		{4, "press", "按下才亮", core.Intent{},
+			core.Intent{Kind: core.IntentReactive, Color: core.RGB{R: 0xff, G: 0xff, B: 0xff}}},
 	}
 	for _, e := range extras {
 		if e.level <= s.Seeded {
 			continue
 		}
 		m, k, sc := "m-"+e.slug, "k-"+e.slug, "s-"+e.slug
-		if _, ok := find(s.Matrix, m); !ok {
+		if e.matrix.Kind == "" {
+			m = "" // 这一组没有点阵效果，场景里点阵熄灭
+		} else if _, ok := find(s.Matrix, m); !ok {
 			s.Matrix = append(s.Matrix, Effect{ID: m, Name: e.name, Intent: core.Bake(e.matrix)})
 		}
 		if _, ok := find(s.Keys, k); !ok {

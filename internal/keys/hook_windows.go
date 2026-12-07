@@ -71,6 +71,8 @@ type msg struct {
 type hookTarget struct {
 	events  chan<- event
 	swallow func(string) bool
+	// note 收所有键的按下和松开，给「按下才亮」的背光用。它自己决定记不记，见 pressed.go
+	note func(vk uint32, extended, down bool, at time.Time)
 }
 
 // target 是钩子回调要把事件交给谁。回调是进程级的全局函数，只能通过全局变量找到接收方。
@@ -86,10 +88,15 @@ func hookProc(nCode int32, wParam, lParam uintptr) uintptr {
 		// lParam 指向系统给的结构，在回调返回前一直有效。
 		kb := *(**kbdllhook)(unsafe.Pointer(&lParam))
 		t := target.Load()
+		down := wParam == wmKeyDown || wParam == wmSysKeyDown
+		if t != nil && kb.extraInfo != injectedMark {
+			// 我们自己替用户按的快捷键不算：灯要跟着手指，不是跟着 tally
+			t.note(kb.vkCode, kb.flags&llkhfExtended != 0, down, time.Now())
+		}
 		if t != nil && kb.vkCode >= vkF1 && kb.vkCode <= vkF24 && kb.extraInfo != injectedMark {
 			name := fmt.Sprintf("F%d", 1+kb.vkCode-vkF1)
 			select {
-			case t.events <- event{key: name, down: wParam == wmKeyDown || wParam == wmSysKeyDown, at: time.Now()}:
+			case t.events <- event{key: name, down: down, at: time.Now()}:
 			default:
 			}
 			if t.swallow(name) {
@@ -101,7 +108,7 @@ func hookProc(nCode int32, wParam, lParam uintptr) uintptr {
 	return r
 }
 
-func listen(events chan<- event, swallow func(string) bool) (func(), error) {
+func listen(events chan<- event, swallow func(string) bool, note func(uint32, bool, bool, time.Time)) (func(), error) {
 	ready := make(chan error, 1)
 	exited := make(chan struct{})
 	var tid uintptr
@@ -112,7 +119,7 @@ func listen(events chan<- event, swallow func(string) bool) (func(), error) {
 		defer close(exited)
 
 		tid, _, _ = procGetCurrentThreadId.Call()
-		target.Store(&hookTarget{events: events, swallow: swallow})
+		target.Store(&hookTarget{events: events, swallow: swallow, note: note})
 		defer target.Store(nil)
 
 		mod, _, _ := procGetModuleHandleW.Call(0)

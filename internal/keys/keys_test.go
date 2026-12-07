@@ -178,3 +178,29 @@ func TestStopReleasesHeld(t *testing.T) {
 		t.Fatalf("退出时应松开按住的快捷键，实际 %q", rec.log)
 	}
 }
+
+// 按下才亮用的数据：没人问就不记；按着是 1，松开后渐暗；隔久了再问，旧的作废。
+func TestPressed(t *testing.T) {
+	s := New(nil, nil)
+	now := time.Now()
+	s.presses.note(0x41, false, true, now)
+	if got := s.Pressed(now, time.Second); len(got) != 0 {
+		t.Fatalf("没人问的时候不该记：%v", got)
+	}
+	s.presses.note(0x41, false, true, now)  // a
+	s.presses.note(0x0d, true, true, now)   // 小键盘回车
+	s.presses.note(0x24, true, true, now)   // 导航区 Home
+	s.presses.note(0xa1, false, true, now)  // 右 Shift
+	s.presses.note(0xa1, false, false, now) // 松开
+	s.presses.note(0x42, false, false, now) // 没按过的 b 松开，不算
+	got := s.Pressed(now.Add(500*time.Millisecond), time.Second)
+	if got["a"] != 1 || got["kpenter"] != 1 || got["home"] != 1 || got["enter"] != 0 || got["b"] != 0 {
+		t.Fatalf("按着的键不对：%v", got)
+	}
+	if v := got["rshift"]; v < 0.45 || v > 0.55 {
+		t.Fatalf("松开半秒、余晖一秒，应该半亮：%v", v)
+	}
+	if got := s.Pressed(now.Add(time.Minute), time.Second); len(got) != 0 {
+		t.Fatalf("隔了很久再问，之前记的应该作废：%v", got)
+	}
+}

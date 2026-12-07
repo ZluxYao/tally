@@ -210,3 +210,28 @@ func TestRenderFrames(t *testing.T) {
 		t.Fatalf("预览要知道一圈多长、一帧多久：%v %v", Loop(in), Tick(in))
 	}
 }
+
+// 按下才亮：填了哪些键就亮哪些键；没人填（预览）时放演示，真机上绝不能出现演示。
+func TestRenderSurfaceReactive(t *testing.T) {
+	sf := device.Surface{Kind: device.SurfaceKeys,
+		Keys:  []device.KeyPos{{X: 0, W: 1, H: 1}, {X: 1, W: 1, H: 1}, {X: 2, W: 1, H: 1}},
+		Names: []string{"t", "w", ""}}
+	look := core.Look{Keys: core.Intent{Kind: core.IntentReactive, Color: core.RGB{R: 200}}}
+	if f := RenderSurface(look, sf, 0); f.Pix[0].R != 200 || f.Pix[1].R != 0 {
+		t.Fatalf("预览应该放演示，第一下敲的是 t：%v", f.Pix)
+	}
+	now := time.Now()
+	live := WithPressed(look, func(time.Time, time.Duration) map[string]float64 {
+		return map[string]float64{"w": 0.5}
+	}, now)
+	if f := RenderSurface(live, sf, 0); f.Pix[0].R != 0 || f.Pix[1].R != 100 || f.Pix[2].R != 0 {
+		t.Fatalf("应该只有 w 半亮：%v", f.Pix)
+	}
+	none := WithPressed(look, nil, now)
+	if f := RenderSurface(none, sf, 0); none.Keys.Pressed == nil || f.Pix[0].R != 0 {
+		t.Fatalf("没有按键监听时应该全灭而不是放演示：%v", f.Pix)
+	}
+	if Idle(none, sf) {
+		t.Fatal("没键按着时也不该交还给键盘：交还了键盘自带的灯效就回来了")
+	}
+}

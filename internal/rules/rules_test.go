@@ -291,14 +291,17 @@ func TestSeedBuiltinsOnce(t *testing.T) {
 		t.Fatal("解析本身不该补预设，界面保存也走这条路")
 	}
 	s.Seed()
-	if _, ok := s.SceneLook("s-question"); !ok || len(s.Matrix) != 4 || len(s.Keys) != 4 {
-		t.Fatalf("老文件加载后应该补上后来加的四组预设：%+v", s.Scenes)
+	if _, ok := s.SceneLook("s-question"); !ok || len(s.Matrix) != 4 || len(s.Keys) != 5 {
+		t.Fatalf("老文件加载后应该补上后来加的五组预设：%+v", s.Scenes)
 	}
 	// 已经补过第二批的文件只补第三批，第二批里被删掉的不回来
 	half := Set{Seeded: 2}
 	half.Seed()
-	if _, ok := half.SceneLook("s-idle"); !ok || len(half.Scenes) != 1 {
-		t.Fatalf("只该补上待机这一组：%+v", half.Scenes)
+	if _, ok := half.SceneLook("s-idle"); !ok || len(half.Scenes) != 2 {
+		t.Fatalf("只该补上待机和按下才亮：%+v", half.Scenes)
+	}
+	if l, ok := half.SceneLook("s-press"); !ok || l.Keys.Kind != core.IntentReactive || l.Matrix.Kind != core.IntentOff {
+		t.Fatalf("按下才亮的场景应该点阵熄灭：%+v", l)
 	}
 	s.Scenes, s.Matrix, s.Keys = nil, nil, nil
 	raw, _ := json.Marshal(s)
