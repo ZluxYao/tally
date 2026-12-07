@@ -12,7 +12,7 @@ node_modules/
 /state/
 *.log
 
-# 逆向用的厂商网页包等素材，只在本地留，不进仓库
+# 本地调试素材，只在本地留，不进仓库
 /research/
 
 .DS_Store

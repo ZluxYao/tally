@@ -146,8 +146,8 @@ func spinner(f device.Frame, in core.Intent, elapsed time.Duration) {
 	}
 }
 
-// claude 按 Claude Code 的顺序播放星芒：六帧正着一遍再倒着一遍（两头各停两拍），
-// 和它源码里 [...frames, ...frames.reverse()] 的写法一致。
+// claude 播放星芒：六帧正着一遍再倒着一遍（两头各停两拍），
+// 来回播比单向循环看着更像在呼吸，不会每轮末尾跳一下。
 func claude(f device.Frame, in core.Intent, elapsed time.Duration) {
 	n := len(core.ClaudeFrames)
 	i := int(phase(elapsed, pick(in.Period, claudePeriod))*float64(2*n)) % (2 * n)

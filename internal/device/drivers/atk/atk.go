@@ -52,7 +52,7 @@ const (
 	cmdEndSync     = 61
 )
 
-// 配置区共 64 字节，一条报文塞不下，要分三段读写。段的切分照抄厂商网页的抓包，
+// 配置区共 64 字节，一条报文塞不下，要分三段读写。段的切分沿用前身项目的做法，
 // 换别的切法设备认不认没试过，也没必要试。
 const configSize = 64
 
@@ -213,7 +213,7 @@ func (k *Keyboard) Show(ctx context.Context, f device.Frame) error {
 
 	for off := 0; off < frameBytes; off += frameChunk {
 		// 最后一包只有 12 字节有效数据，但长度字段照样填 24、后面补零：
-		// 厂商网页和前身项目都是这么发的，真机认这个；填 12 设备收不收没验证过
+		// 前身项目一直这么发，真机认这个；填 12 设备收不收没验证过
 		chunk := make([]byte, frameChunk)
 		copy(chunk, buf[off:min(off+frameChunk, frameBytes)])
 		// 推帧不等应答。一帧要发 5 条报文，每条都等一个来回的话单帧要几十毫秒，

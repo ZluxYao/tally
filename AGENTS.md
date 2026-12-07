@@ -54,7 +54,7 @@ internal/config/        配置、显示规则、设备原始配置保险库、�
 internal/autostart/     开机自启（按平台分文件，还没有）
 frontend/               界面源码 + **提交进仓库的 dist**（go:embed 进二进制）
 hooks/                  各 agent 的接入脚本
-tools/                  hid-sniffer.js 等辅助工具
+tools/                  辅助工具
 docs/                   架构、接入指南、决策记录、会话日志
 ```
 
@@ -103,9 +103,10 @@ hook 由 agent 拉起，可能落在带路径重定向的沙箱里；daemon 是�
 
 安全：绑 `127.0.0.1`、配置目录放 token 校验、检查 `Origin`。否则任何网页都能戳用户的键盘。
 
-### 5. 不准把厂商的网页包、固件、反编译产物提进仓库
+### 5. 不准把厂商的代码、固件、安装包提进仓库
 
-逆向出协议做互操作是正当的，连厂商代码一起传不是。抓包素材留在本地 `research/`（已 gitignore）。
+仓库里只放我们自己写的代码和协议说明。任何第三方的代码、素材、二进制都不进仓库，
+本地调试素材留在 `research/`（已 gitignore）。
 
 ## 新增一个 Sink（键盘 / 灯 / 其它设备）
 
@@ -116,8 +117,8 @@ hook 由 agent 拉起，可能落在带路径重定向的沙箱里；daemon 是�
 4. 在 `internal/device/registry.go` 注册
 5. 更新 `docs/adding-a-keyboard.md` 里的设备清单
 
-接新设备的常规手段是抓厂商网页配置工具的 HID 流量，流程见 `docs/adding-a-keyboard.md`，
-工具是 `tools/hid-sniffer.js`。**运行时一行浏览器代码都不碰** —— 网页只是抓规格的工具。
+接新设备的流程见 `docs/adding-a-keyboard.md`，优先走 QMK raw HID 这类公开协议。
+**运行时一行浏览器代码都不碰**，也不依赖厂商软件。
 
 ## 新增一个 Source（软件 / CI / 任何状态来源）
 

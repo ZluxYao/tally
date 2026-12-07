@@ -35,13 +35,12 @@ Source ──▶ Event ──▶ Aggregator ──▶ Rules ──▶ Intent ─
 
 | 层级 | 范围 | 代价 |
 |---|---|---|
-| **通用 QMK raw HID** | 任何开了 `RAW_ENABLE` 的 QMK / Vial 键盘 | 零逆向 |
-| **厂商私有命令集** | ATK 等闭源固件，逐个逆向 | 一个设备一份 `PROTOCOL.md` |
+| **通用 QMK raw HID** | 任何开了 `RAW_ENABLE` 的 QMK / Vial 键盘 | 开箱即用 |
+| **厂商私有命令集** | ATK 等闭源固件，逐个适配 | 一个设备一份 `PROTOCOL.md` |
 | **tally 原生协议** | 自己刷固件的人，几十行实现 | 一份文档化的命令集 |
 
-接新设备的办法是抓厂商网页配置工具的 HID 流量，流程见
-[docs/adding-a-keyboard.md](docs/adding-a-keyboard.md)。**运行时不碰浏览器** ——
-网页只是抓规格的工具，不是依赖。
+接新设备的流程见 [docs/adding-a-keyboard.md](docs/adding-a-keyboard.md)。
+**运行时不碰浏览器**，也不依赖厂商软件。
 
 ## 平台
 
