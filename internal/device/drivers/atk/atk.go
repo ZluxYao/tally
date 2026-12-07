@@ -43,6 +43,9 @@ const (
 	replyTimeout = 1200 * time.Millisecond
 )
 
+// errRejected 表示键盘用状态 0x0F 拒绝了命令，也就是握手已经失效。
+var errRejected = errors.New("键盘拒绝了命令，通常是没先握手")
+
 // 命令号。只列用得到的，完整清单见 PROTOCOL.md。
 const (
 	cmdHandshake   = 16 // 全局开关，必须先发
@@ -309,8 +312,27 @@ func (k *Keyboard) restore() error {
 	return k.writeConfig(cur)
 }
 
-// readConfig 读回完整 64 字节配置。调用方须持锁。
+// readConfig 读回完整 64 字节配置，被拒时补一次握手再读。调用方须持锁。
+//
+// 握手状态存在键盘 / 接收器上，不分进程：别的程序（厂商软件、同类工具）退出时发一条
+// 17 号「结束通信」，我们这边的每条命令就都回 0x0F。推帧不读应答所以毫无察觉，
+// 只有读配置会撞上。真机上见过 Verify 因此连续失败九分多钟，直到别的进程碰巧握了一次手。
+// 补握手放在这里而不是只放在 Verify 里，是因为还原（restore）也要先读配置：
+// 被关在门外时退出，用户的原始设置就还不回去了。
 func (k *Keyboard) readConfig() ([]byte, error) {
+	cfg, err := k.readConfigOnce()
+	if !errors.Is(err, errRejected) {
+		return cfg, err
+	}
+	if _, err := k.command(cmdHandshake, 0, nil, 0, true); err != nil {
+		return nil, fmt.Errorf("键盘握手已失效，重新握手失败: %w", err)
+	}
+	k.retakes++
+	return k.readConfigOnce()
+}
+
+// readConfigOnce 读一遍 64 字节配置，不做任何重试。调用方须持锁。
+func (k *Keyboard) readConfigOnce() ([]byte, error) {
 	cfg := make([]byte, configSize)
 	for _, c := range configChunks {
 		addr, n := c[0], c[1]
@@ -404,7 +426,7 @@ func (k *Keyboard) await(seq uint16, deadline time.Time) ([]byte, error) {
 		}
 		if msg[statusOffset] != statusOK {
 			if msg[statusOffset] == statusReject {
-				return nil, fmt.Errorf("键盘拒绝了命令 %d，通常是没先握手", msg[1])
+				return nil, fmt.Errorf("命令 %d: %w", msg[1], errRejected)
 			}
 			return nil, fmt.Errorf("键盘拒绝了命令 %d（状态 0x%02x）", msg[1], msg[statusOffset])
 		}
@@ -433,7 +455,7 @@ func (k *Keyboard) SetBrightness(b uint8) error {
 	return nil
 }
 
-// Retakes 返回至今抢回设备的次数，给诊断端点用。
+// Retakes 返回至今抢回设备的次数（掉出外部帧模式、握手失效都算），给诊断端点用。
 func (k *Keyboard) Retakes() int {
 	k.mu.Lock()
 	defer k.mu.Unlock()
