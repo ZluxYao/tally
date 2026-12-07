@@ -9,8 +9,8 @@ interface Props {
 }
 
 const label = (d: KeyboardDevice) => d.name || `未命名设备 ${d.id}`;
-const sub = (d: KeyboardDevice) =>
-  `${d.held ? "tally 控制中" : "仅预览"} · ${
+const sub = (d: KeyboardDevice, viewing: boolean) =>
+  `${d.held ? "tally 控制中" : viewing ? "仅预览" : "选中检测"} · ${
     d.adapted ? d.profile : d.profile ? `通用 · ${d.profile}` : "通用 · 还没选配列"
   }`;
 
@@ -107,7 +107,7 @@ export function DeviceSwitch({ list, onChanged, onError }: Props) {
                       />
                       <span className="truncate">{label(d)}</span>
                     </span>
-                    <span className="text-xs text-dim">{sub(d)}</span>
+                    <span className="text-xs text-dim">{sub(d, on)}</span>
                   </button>
                 </li>
               );

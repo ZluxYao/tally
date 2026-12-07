@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/ZluxYao/tally/internal/core"
 	"github.com/ZluxYao/tally/internal/device"
 	"github.com/ZluxYao/tally/internal/device/drivers/atk"
+	"github.com/ZluxYao/tally/internal/device/drivers/via"
 	"github.com/ZluxYao/tally/internal/keys"
 	"github.com/ZluxYao/tally/internal/layout"
 	"github.com/ZluxYao/tally/internal/render"
@@ -48,6 +50,7 @@ var fallbackCaps = device.Caps{Width: 6, Height: 6, Color: device.ColorRGB, MaxF
 func drivers() *device.Registry {
 	r := &device.Registry{}
 	r.Register("atk", atk.Open)
+	r.Register("via", via.Open)
 	return r
 }
 
@@ -125,7 +128,7 @@ func start(version string, web fs.FS, desktop bool) (*App, error) {
 	if err != nil {
 		log.Printf("%v", err)
 	}
-	scr := &screen{agg: agg, rules: store, cfg: cfg, lib: lib, kbs: kbs}
+	scr := &screen{agg: agg, rules: store, cfg: cfg, lib: lib, kbs: kbs, selection: make(chan struct{}, 1)}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &App{
@@ -210,23 +213,85 @@ func (a *App) Stop() {
 
 // drive 找键盘、接管、跑渲染循环；键盘掉了就回头重新找，直到 ctx 取消。
 func drive(ctx context.Context, reg *device.Registry, agg *core.Aggregator, vault device.Vault, store *rules.Store, scr *screen) {
+	var kb device.Sink
+	var name string
+	open := func(id string) (device.Sink, string, error) {
+		scr.mu.Lock()
+		hidden := slices.Clone(scr.kbs.Hidden)
+		scr.mu.Unlock()
+		return reg.OpenFirst(ctx, vault, scr.Brightness(), func(vid, pid uint16) bool {
+			key := portID(vid, pid)
+			return (id == "" || key == id) && !slices.Contains(hidden, key)
+		})
+	}
 	for ctx.Err() == nil {
-		kb, name, err := reg.OpenFirst(ctx, vault, scr.Brightness())
-		if err != nil {
-			scr.detach(err)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(retryEvery):
+		if kb == nil {
+			if want := scr.Viewing(); want != "" {
+				kb, name, _ = open(want)
 			}
-			continue
+		}
+		if kb == nil {
+			var err error
+			kb, name, err = open("")
+			if err != nil {
+				scr.detach(err)
+				select {
+				case <-ctx.Done():
+					return
+				case <-scr.selection:
+				case <-time.After(retryEvery):
+				}
+				continue
+			}
 		}
 
 		log.Printf("已接管键盘（驱动 %s）", name)
 		r := runner.New(agg, kb, runner.Options{Rules: store, Place: scr.place})
-		scr.attach(kb, r)
-		if err := r.Run(ctx); err != nil {
-			log.Printf("键盘失联，准备重新接管: %v", err)
+		scr.attach(kb, r, name)
+		// 先让新设备完成握手。点到鼠标接收器等只能预览的设备时，原键盘继续显示。
+		runCtx, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- r.Run(runCtx) }()
+		active := ""
+		if usb, ok := kb.(device.USBDevice); ok {
+			active = portID(usb.USBID())
+		}
+		pluggedIn := func(p plugged) bool { return portID(p.vid, p.pid) == active }
+		wasListed := active != "" && slices.ContainsFunc(scr.scan.get(), pluggedIn)
+		var next device.Sink
+		var nextName string
+		ticker := time.NewTicker(retryEvery)
+	run:
+		for {
+			select {
+			case err := <-done:
+				if err != nil {
+					log.Printf("键盘失联，准备重新接管: %v", err)
+				}
+				done = nil
+				break run
+			case <-ctx.Done():
+				break run
+			case <-ticker.C:
+				// 空闲的整组灯光不推帧。靠 USB 拔出通知的枚举结果及时换设备，
+				// 不必等渲染循环攒满写入失败次数。
+				if wasListed && !slices.ContainsFunc(scr.scan.get(), pluggedIn) {
+					break run
+				}
+			case <-scr.selection:
+			}
+			want := scr.Viewing()
+			if want != "" && want != active {
+				next, nextName, _ = open(want)
+				if next != nil {
+					break run
+				}
+			}
+		}
+		ticker.Stop()
+		stop()
+		if done != nil {
+			<-done
 		}
 
 		// 先摘掉再还原：还原期间界面要是来改亮度，写进去的值会被还原覆盖掉，
@@ -240,6 +305,13 @@ func drive(ctx context.Context, reg *device.Registry, agg *core.Aggregator, vaul
 			log.Printf("释放键盘时出错: %v", err)
 		}
 		cancel()
+		kb, name = next, nextName
+	}
+	// 新设备刚握手成功时也可能收到退出信号。
+	if kb != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = kb.Close(closeCtx, scr.restore())
 	}
 }
 
@@ -254,17 +326,20 @@ type screen struct {
 	lib   *layout.Library
 	scan  scanner
 
-	mu      sync.Mutex
-	cfg     config.Config
-	kbs     config.Keyboards
-	kb      device.Sink
-	runner  *runner.Runner
-	waiting error
+	mu        sync.Mutex
+	cfg       config.Config
+	kbs       config.Keyboards
+	kb        device.Sink
+	runner    *runner.Runner
+	driver    string
+	selection chan struct{}
+	waiting   error
 }
 
-func (s *screen) attach(kb device.Sink, r *runner.Runner) {
+func (s *screen) attach(kb device.Sink, r *runner.Runner, driver string) {
 	s.mu.Lock()
 	s.kb, s.runner, s.waiting = kb, r, nil
+	s.driver = driver
 	s.mu.Unlock()
 }
 
@@ -316,10 +391,10 @@ func (s *screen) caps() (device.Caps, bool) {
 	p, _ := api.PickProfile(s.lib, s.Device(), s.Selected())
 	for _, m := range p.Modules {
 		if m.Type == layout.ModuleMatrix && m.Cols > 0 && m.Rows > 0 {
-			return device.Caps{Width: m.Cols, Height: m.Rows, Color: device.ColorRGB, MaxFPS: previewFPS}, kb != nil
+			return device.Caps{Width: m.Cols, Height: m.Rows, Color: device.ColorRGB, MaxFPS: previewFPS}, false
 		}
 	}
-	return fallbackCaps, kb != nil
+	return fallbackCaps, false
 }
 
 // Frame 实现 api.Screen。
@@ -414,12 +489,12 @@ func (s *screen) Library() *layout.Library { return s.lib }
 // Device 实现 api.Keyboard。
 func (s *screen) Device() api.KeyboardDevice {
 	s.mu.Lock()
-	kb := s.kb
+	kb, driver := s.kb, s.driver
 	s.mu.Unlock()
 	if kb == nil {
 		return api.KeyboardDevice{}
 	}
-	d := api.KeyboardDevice{Connected: true}
+	d := api.KeyboardDevice{Connected: true, Generic: driver == "via"}
 	if u, ok := kb.(device.USBDevice); ok {
 		d.USB = true
 		d.VID, d.PID = u.USBID()
@@ -469,6 +544,9 @@ func (s *screen) surfaces(p layout.Profile, held bool) []device.Surface {
 		for _, sf := range kb.Surfaces() {
 			out = append(out, placeKeys(sf, p))
 			seen[sf.ID] = true
+			if sf.Kind == device.SurfaceLighting {
+				seen["keys"] = true
+			}
 		}
 	}
 	for _, sf := range profileSurfaces(p) {

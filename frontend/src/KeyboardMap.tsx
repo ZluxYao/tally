@@ -52,6 +52,7 @@ export function KeyboardMap({ profile, frame, pick, choose }: Props) {
   // 退而找一个只有 count 的面
   const keysSurface = frame?.surfaces.keys ?? Object.values(frame?.surfaces ?? {}).find((s) => s.count != null && s.w == null)
   const leds = useMemo(() => split(keysSurface?.pix), [keysSurface?.pix])
+  const groupColor = frame?.surfaces.lighting?.pix
   const litCount = leds.filter((c) => !dark(c)).length
 
   if (W === 0 || H === 0) {
@@ -69,7 +70,7 @@ export function KeyboardMap({ profile, frame, pick, choose }: Props) {
     >
       <div className="kb relative" style={{ aspectRatio: `${W} / ${H}`, containerType: 'inline-size' }}>
         {profile.keys.map((k) => {
-          const c = k.led != null ? leds[k.led] : undefined
+          const c = groupColor ?? (k.led != null ? leds[k.led] : undefined)
           const on = !dark(c)
           const color = on ? lift(c!) : ''
           // 键帽上能放几个字：太窄的键（方向键旁的缝、1 键宽放长名字）宁可不写

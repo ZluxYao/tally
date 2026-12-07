@@ -243,6 +243,27 @@ var followCaps = device.Caps{Width: core.PatternGrid, Height: core.PatternGrid, 
 //
 // 收整个 Look 而不是一个 Intent，是因为「跟随点阵」的背光要知道点阵在画什么。
 func RenderSurface(look core.Look, s device.Surface, elapsed time.Duration) device.Frame {
+	if s.Kind == device.SurfaceLighting {
+		// 整组灯共享一个颜色。点阵取当前最亮的一格，避免跟随空白的中心点。
+		if look.Keys.Kind == core.IntentFollow {
+			f := Render(look.Matrix, followCaps, elapsed)
+			var brightest core.RGB
+			for _, c := range f.Pix {
+				if max(c.R, c.G, c.B) > max(brightest.R, brightest.G, brightest.B) {
+					brightest = c
+				}
+			}
+			return device.Frame{W: 1, H: 1, Pix: []core.RGB{Scale(brightest, followGain)}}
+		}
+		in := look.Keys
+		if in.Kind == core.IntentPick {
+			in.Kind = core.IntentOff
+			if len(in.Steps) > 0 && len(in.Steps[int(elapsed/pick(in.FrameDur, core.DefaultFrameDur))%len(in.Steps)]) > 0 {
+				in.Kind = core.IntentSolid
+			}
+		}
+		return RenderKeys(in, []device.KeyPos{{W: 1, H: 1}}, elapsed)
+	}
 	if s.Kind != device.SurfaceKeys {
 		return Render(look.Matrix, s.Caps, elapsed)
 	}
@@ -280,7 +301,7 @@ func picked(in core.Intent, s device.Surface, elapsed time.Duration) device.Fram
 // 点阵屏永远不算——没东西显示时它就该是黑的。
 // 闪烁灭掉的那半秒不算空闲：那是画面的一部分，交还的话键盘的灯效会在里面一闪一闪。
 func Idle(look core.Look, s device.Surface) bool {
-	if s.Kind != device.SurfaceKeys {
+	if s.Kind != device.SurfaceKeys && s.Kind != device.SurfaceLighting {
 		return false
 	}
 	switch look.Keys.Kind {

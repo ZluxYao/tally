@@ -38,6 +38,7 @@ const TIER: Record<Tier, { text: string; tip: string; cls: string }> = {
 const SURFACE_NAME: Record<string, string> = {
   matrix: "点阵屏",
   keys: "按键背光",
+  lighting: "整组灯光",
 };
 
 // 帧轮询约 14 帧每秒：够看清动画，又不至于让 tally 一直忙着渲染给界面看
@@ -84,7 +85,7 @@ export function Keyboard({ diag, diagError, onNotice }: Props) {
       <header className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
         <div className="min-w-0">
           <h1 className="text-3xl leading-tight font-semibold tracking-tight">
-            {(other && info?.device?.name) ||
+            {((other || info?.tier === "generic") && info?.device?.name) ||
               info?.profile.name ||
               (legacy ? "键盘" : "…")}
           </h1>
@@ -96,7 +97,7 @@ export function Keyboard({ diag, diagError, onNotice }: Props) {
             {diagError
               ? diagError.message
               : other
-                ? `插着，但 tally 还不会控制它 · 按「${info?.profile.name ?? "通用配列"}」预览`
+                ? `已检测到设备 · 按「${info?.profile.name ?? "通用配列"}」预览`
                 : connected
                   ? `已连接${dev?.device_id ? ` · ${dev.device_id}` : ""}`
                   : "没连上。插上后会自动接管。"}
@@ -123,7 +124,7 @@ export function Keyboard({ diag, diagError, onNotice }: Props) {
           info={info}
           reason={
             other
-              ? "tally 还不会控制这把键盘的灯。有了它的驱动或通用灯光通道之后才会真的亮。"
+              ? "选中设备后会自动检测灯光协议，接管成功后这里会显示可控制的灯光。"
               : dev?.reason
           }
         />
@@ -298,7 +299,7 @@ function LiveNote({ info, reason }: { info: KeyboardInfo; reason?: string }) {
 }
 
 function SurfaceChip({ s, live }: { s: SurfaceInfo; live: boolean }) {
-  const size = s.kind === "matrix" ? `${s.w}×${s.h}` : `${s.count} 颗灯`;
+  const size = s.kind === "lighting" ? "VIA · 统一变色" : s.kind === "matrix" ? `${s.w}×${s.h}` : `${s.count} 颗灯`;
   return (
     <li className="flex items-center gap-2 rounded-full border border-line bg-white px-3 py-1">
       {/* 实心点 = 键盘上真的亮，空心圈 = 只在界面上看；文字也写明，不只靠颜色 */}
@@ -377,7 +378,7 @@ function DeviceList({
               >
                 <span className="font-medium">{label(d)}</span>
                 <span className="text-xs text-dim">
-                  {d.held ? "tally 控制中" : "仅预览"} ·{" "}
+                  {d.held ? "tally 控制中" : on ? "仅预览" : "选中检测"} ·{" "}
                   {d.adapted
                     ? d.profile
                     : d.profile

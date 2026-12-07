@@ -88,7 +88,7 @@ export function Effects({ doc, notice, onSave, onError }: Props) {
   }, []);
   // 读不到键盘信息时两种面都显示，宁可多不要少
   const hasMatrix = !info || info.surfaces.some((s) => s.kind === "matrix");
-  const hasKeys = !info || info.surfaces.some((s) => s.kind === "keys");
+  const hasKeys = !info || info.surfaces.some((s) => s.kind === "keys" || s.kind === "lighting");
   const profile = info?.profile ?? null;
 
   const tabs: { id: Tab; name: string }[] = [

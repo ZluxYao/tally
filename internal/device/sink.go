@@ -44,6 +44,8 @@ const (
 	SurfaceMatrix SurfaceKind = "matrix"
 	// SurfaceKeys 是逐键背光：N 颗灯，每颗带物理坐标。
 	SurfaceKeys SurfaceKind = "keys"
+	// SurfaceLighting 是统一设置颜色的一组灯。驱动只接收一个 RGB 像素。
+	SurfaceLighting SurfaceKind = "lighting"
 )
 
 // KeyPos 是一颗灯在键盘上的物理位置，单位是一个键宽，沿用 QMK info.json 的写法。
@@ -90,6 +92,13 @@ type Vault interface {
 
 	// Recall 取回某个设备的原始配置，第二个返回值表示有没有记录。
 	Recall(deviceID string) ([]byte, bool, error)
+}
+
+// TakeoverVault 记录临时灯效是否还需要还原，避免把用户自己选的常亮模式当成崩溃残留。
+type TakeoverVault interface {
+	Vault
+	PendingRestore(id string) (bool, error)
+	SetPendingRestore(id string, pending bool) error
 }
 
 // Sink 是一个输出设备，由若干个面组成。

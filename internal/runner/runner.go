@@ -60,9 +60,11 @@ type Options struct {
 
 // Stats 是渲染循环的运行计数，给诊断端点用。
 type Stats struct {
-	StartedAt  time.Time
-	Ticks      int64
-	Pushes     int64
+	StartedAt time.Time
+	Ticks     int64
+	Pushes    int64
+	// Releases 计入主动交还灯光的成功次数，只有整组灯的设备空闲时可以一直不推帧。
+	Releases   int64
 	Deduped    int64
 	Verifies   int64
 	PushErrs   int64
@@ -294,6 +296,7 @@ func (r *Runner) release(ctx context.Context, i int, sf device.Surface, rel devi
 	}
 	r.fails = 0
 	r.released[i] = true
+	r.stats.Releases++
 	r.last[i] = nil
 	r.lit[i] = 0
 	r.sumLit()
@@ -316,6 +319,8 @@ func (r *Runner) push(ctx context.Context, i int, sf device.Surface, f device.Fr
 		return
 	}
 	r.last[i] = slices.Clone(f.Pix)
+	// 写灯报错时设备也可能已经改了一半；下一轮进入空闲仍须还原。
+	r.released[i] = false
 	r.mu.Unlock()
 
 	// 推帧放在锁外：持锁期间不做 I/O
@@ -396,7 +401,7 @@ func (r *Runner) Diag() map[string]any {
 // 日志里也看不出来的那类故障，靠人盯计数器是盯不出来的。
 func warn(st Stats) string {
 	switch {
-	case st.Ticks > 0 && st.Pushes == 0:
+	case st.Ticks > 0 && st.Pushes == 0 && st.Releases == 0:
 		return "循环在跑但一帧都没推出去，检查设备是否被厂商软件独占"
 	case st.LastKind != core.KindIdle && st.LastLit == 0:
 		return fmt.Sprintf("当前状态是 %s 却推的是全黑帧，规则配置可能漏了这个状态", st.LastKind)

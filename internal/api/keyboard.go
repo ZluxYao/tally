@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/ZluxYao/tally/internal/core"
@@ -15,7 +16,7 @@ import (
 const (
 	// TierNative 表示有驱动接管着设备，驱动报的面真的在亮。
 	TierNative = "native"
-	// TierGeneric 表示走 OpenRGB 之类的通用通道，目前还不会产生。
+	// TierGeneric 表示通过通用灯光协议接管了设备。
 	TierGeneric = "generic"
 	// TierPreview 表示只能在界面上看灯效，键盘本身不亮。
 	TierPreview = "preview"
@@ -25,6 +26,8 @@ const (
 type KeyboardDevice struct {
 	// Connected 表示有驱动接管着设备。
 	Connected bool
+	// Generic 表示设备通过通用灯光协议接管。
+	Generic bool
 	// USB 表示设备报了 VID / PID，可以拿去匹配键盘文件。
 	USB      bool
 	VID, PID uint16
@@ -259,6 +262,9 @@ func (s *Server) writeKeyboard(w http.ResponseWriter) {
 	tier := TierPreview
 	if dev.Connected {
 		tier = TierNative
+		if dev.Generic {
+			tier = TierGeneric
+		}
 	}
 	live := make(map[string]bool, len(dev.Live))
 	for _, id := range dev.Live {
@@ -438,7 +444,7 @@ func (s *Server) handleCalibrate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, `请求体要像 {"led": 12}，结束校准用 {"led": null}。`)
 		return
 	}
-	if _, _, dev, _ := s.currentProfile(); !dev.Connected {
+	if _, _, dev, _ := s.currentProfile(); !dev.Connected || !slices.Contains(dev.Live, "keys") {
 		writeError(w, http.StatusConflict, "校准要在 tally 正控制着的那把键盘上做，先在列表里选中它。")
 		return
 	}
@@ -469,7 +475,7 @@ func (s *Server) handlePutLEDs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p, ok, dev, _ := s.currentProfile()
-	if !ok || !dev.Connected {
+	if !ok || !dev.Connected || !slices.Contains(dev.Live, "keys") {
 		writeError(w, http.StatusConflict, "校准要在 tally 正控制着的那把键盘上做，先在列表里选中它。")
 		return
 	}

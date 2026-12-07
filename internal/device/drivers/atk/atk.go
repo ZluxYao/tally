@@ -647,6 +647,10 @@ func Discover() ([]hid.Info, error) {
 // 为什么要逐个试：同一把键盘可能同时暴露有线口和 2.4G 接收器两套
 // 0xFF60/0x61 接口，光看描述符分不出哪个真的收命令，只能握手一下看谁应答。
 func OpenFirst(ctx context.Context, vault device.Vault, brightness uint8) (*Keyboard, error) {
+	return openMatching(ctx, vault, brightness, nil)
+}
+
+func openMatching(ctx context.Context, vault device.Vault, brightness uint8, accept device.USBFilter) (*Keyboard, error) {
 	cands, err := Discover()
 	if err != nil {
 		return nil, err
@@ -657,22 +661,28 @@ func OpenFirst(ctx context.Context, vault device.Vault, brightness uint8) (*Keyb
 
 	var errs []error
 	for _, info := range cands {
+		if accept != nil && !accept(info.VendorID, info.ProductID) {
+			continue
+		}
 		k := New(info, vault, brightness)
 		if err := k.Open(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", info.Path, err))
+			errs = append(errs, fmt.Errorf("%04x:%04x: %w", info.VendorID, info.ProductID, err))
 			continue
 		}
 		return k, nil
 	}
-	return nil, fmt.Errorf("找到 %d 个 ATK 接口，但都没能握手成功: %w", len(cands), errors.Join(errs...))
+	if len(errs) == 0 {
+		return nil, errors.New("所选设备没有匹配的 ATK 接口")
+	}
+	return nil, fmt.Errorf("找到 %d 个 ATK 接口，但都没能握手成功: %w", len(errs), errors.Join(errs...))
 }
 
 // Open 是给设备注册表用的打开函数，签名对上 device.Opener。
 //
 // 不能直接把 OpenFirst 塞进注册表：它返回 *Keyboard，失败时那个 nil 指针
 // 装进接口之后就不是 nil 了，调用方判 `s != nil` 会以为打开成功。
-func Open(ctx context.Context, vault device.Vault, brightness uint8) (device.Sink, error) {
-	k, err := OpenFirst(ctx, vault, brightness)
+func Open(ctx context.Context, vault device.Vault, brightness uint8, accept device.USBFilter) (device.Sink, error) {
+	k, err := openMatching(ctx, vault, brightness, accept)
 	if err != nil {
 		return nil, err
 	}

@@ -154,7 +154,14 @@ func (s *screen) saveKeyboards(change func(k *config.Keyboards)) error {
 
 // View 实现 api.Keyboard。
 func (s *screen) View(id string) error {
-	return s.saveKeyboards(func(k *config.Keyboards) { k.Current = id })
+	if err := s.saveKeyboards(func(k *config.Keyboards) { k.Current = id }); err != nil {
+		return err
+	}
+	select {
+	case s.selection <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 // SelectFor 实现 api.Keyboard。

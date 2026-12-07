@@ -13,7 +13,10 @@ import (
 // （ATK 的有线口和 2.4G 接收器），只有握手一下才知道哪个真的收命令，
 // 分成两步的话发现阶段就得先把设备打开一遍。
 // 没找到设备时返回错误，错误信息要能直接给用户看。
-type Opener func(ctx context.Context, vault Vault, brightness uint8) (Sink, error)
+type Opener func(ctx context.Context, vault Vault, brightness uint8, accept USBFilter) (Sink, error)
+
+// USBFilter 决定这次允许打开哪些设备。先过滤再握手，切键盘时才能保留当前输出。
+type USBFilter func(vid, pid uint16) bool
 
 // Driver 是注册表里的一个驱动。
 type Driver struct {
@@ -53,14 +56,14 @@ func (r *Registry) Drivers() []Driver {
 
 // OpenFirst 按注册顺序逐个驱动试，返回第一台接管成功的设备和它的驱动名。
 // 全都失败时把每个驱动的原因合在一起返回。
-func (r *Registry) OpenFirst(ctx context.Context, vault Vault, brightness uint8) (Sink, string, error) {
+func (r *Registry) OpenFirst(ctx context.Context, vault Vault, brightness uint8, accept USBFilter) (Sink, string, error) {
 	drivers := r.Drivers()
 	if len(drivers) == 0 {
 		return nil, "", errors.New("没有注册任何设备驱动")
 	}
 	var errs []error
 	for _, d := range drivers {
-		s, err := d.Open(ctx, vault, brightness)
+		s, err := d.Open(ctx, vault, brightness, accept)
 		if err == nil {
 			return s, d.Name, nil
 		}

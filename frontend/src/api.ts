@@ -234,7 +234,7 @@ export type Tier = "native" | "generic" | "preview";
 /** 设备上的一块能发光的面。live 为 false 表示只在界面上预览，键盘上这块不会亮。 */
 export interface SurfaceInfo {
   id: string;
-  kind: "matrix" | "keys";
+  kind: "matrix" | "keys" | "lighting";
   w?: number;
   h?: number;
   count?: number;

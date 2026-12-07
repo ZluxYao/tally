@@ -35,7 +35,7 @@ Source ──▶ Event ──▶ Aggregator ──▶ Rules ──▶ Intent ─
 
 | 层级 | 范围 | 代价 |
 |---|---|---|
-| **通用 QMK raw HID** | 任何开了 `RAW_ENABLE` 的 QMK / Vial 键盘 | 开箱即用 |
+| **通用 VIA 灯光** | 固件实现 VIA 协议 `0x000C` / `0x000D` 的标准 RGB Matrix 或 RGBLight 通道 | 自动探测，整组变色；已在 SKN 青龙 4.0 Knob 的无线接收器上验证 |
 | **厂商私有命令集** | ATK 等闭源固件，逐个适配 | 一个设备一份 `PROTOCOL.md` |
 | **tally 原生协议** | 自己刷固件的人，几十行实现 | 一份文档化的命令集 |
 

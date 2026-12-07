@@ -1,11 +1,14 @@
 package config
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/ZluxYao/tally/internal/device"
@@ -15,11 +18,9 @@ import (
 // 而不是等到驱动拿它去接管设备时才发现。
 var _ device.Vault = (*Vault)(nil)
 
-// Vault 是设备原始配置的保险库，落盘在配置目录下的 vault.json。
+// Vault 把原始配置分设备保存在 devices 目录，兼容旧版的 vault.json。
 //
-// 文件内容是 map[设备 id]base64(原始字节)。显式做 base64 而不是直接存 []byte
-// 让 encoding/json 代劳：结果其实一样，但 map[string]string 打开一看就知道
-// 每个值是什么，不用去翻 json 包的文档才明白那串字符怎么来的。
+// 新记录是单份 JSON 编码的原始字节，旧记录按设备 ID 从原表迁入。
 //
 // 同一个实例可以被多个 goroutine 并发使用（多台设备各自在接管）。
 // 不在内存里缓存：每次都从盘上读，盘就是唯一的真相。Remember 一辈子只在
@@ -53,26 +54,31 @@ func (v *Vault) Remember(deviceID string, raw []byte) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
+	path := v.pristinePath(deviceID)
+	if data, err := os.ReadFile(path); err == nil {
+		var saved []byte
+		return json.Unmarshal(data, &saved)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	m, err := v.load()
 	if err != nil {
 		// 读不出来时不能当成空表继续写：那会把文件里其它设备的原始配置全部盖掉。
 		return err
 	}
-	if _, ok := m[deviceID]; ok {
-		return nil
+	if old, ok := m[deviceID]; ok {
+		// 旧保险库是首次接管前的原值。升级时设备可能还留着 tally 写的值。
+		raw, err = base64.StdEncoding.DecodeString(old)
+		if err != nil {
+			return fmt.Errorf("解析旧保险库记录失败: %w", err)
+		}
 	}
-	m[deviceID] = base64.StdEncoding.EncodeToString(raw)
-
-	data, err := json.MarshalIndent(m, "", "  ")
+	data, err := json.Marshal(raw)
 	if err != nil {
 		return fmt.Errorf("序列化保险库失败: %w", err)
 	}
-	// 必须原子写：写到一半断电留下半个 JSON，下次 load 失败，
-	// 等于所有设备的原始配置一起丢了 —— 正是保险库要防的那件事。
-	//
-	// 这里持锁写文件是刻意的：读-改-写必须是一个整体，否则两台设备同时首次接管，
-	// 后写的会用旧快照把先写的那条冲掉。
-	if err := writeAtomic(v.path, append(data, '\n')); err != nil {
+	// 首次备份落盘成功后才允许改设备。
+	if err := writeAtomic(path, append(data, '\n')); err != nil {
 		return fmt.Errorf("保存设备 %s 的原始配置失败: %w", deviceID, err)
 	}
 	return nil
@@ -83,6 +89,17 @@ func (v *Vault) Recall(deviceID string) ([]byte, bool, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
+	data, err := os.ReadFile(v.pristinePath(deviceID))
+	if err == nil {
+		var raw []byte
+		if err := json.Unmarshal(data, &raw); err != nil {
+			return nil, false, err
+		}
+		return raw, true, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
 	m, err := v.load()
 	if err != nil {
 		return nil, false, err
@@ -97,6 +114,36 @@ func (v *Vault) Recall(deviceID string) ([]byte, bool, error) {
 			"（文件可能被手工改过）: %w", v.path, deviceID, err)
 	}
 	return raw, true, nil
+}
+
+func (v *Vault) pristinePath(id string) string {
+	// 老驱动可能把任意 USB 序列号拼进 ID；只用可移植的文件名。
+	if !filepath.IsLocal(id) || strings.ContainsAny(id, `/\:<>"|?*`) || len(id) > 120 {
+		id = fmt.Sprintf("%x", sha256.Sum256([]byte(id)))
+	}
+	return filepath.Join(filepath.Dir(v.path), "devices", id+".pristine.json")
+}
+
+// PendingRestore 表示上一次临时写灯之后，进程是否还欠这把键盘一次还原。
+func (v *Vault) PendingRestore(id string) (bool, error) {
+	_, err := os.Stat(v.pristinePath(id) + ".active")
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// SetPendingRestore 在第一条写灯命令前标记，核实原值恢复后清除。
+func (v *Vault) SetPendingRestore(id string, pending bool) error {
+	path := v.pristinePath(id) + ".active"
+	if pending {
+		return writeAtomic(path, []byte("1\n"))
+	}
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // load 读出整张表。文件不存在返回空表；调用方必须持有 v.mu。
