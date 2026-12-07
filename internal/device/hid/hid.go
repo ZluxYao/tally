@@ -32,12 +32,17 @@ type Info struct {
 	Product      string
 	Manufacturer string
 	Serial       string
+	// Bus 是设备挂在哪种总线上："usb"、"bluetooth"、"i2c"、"spi"，认不出来是空串。
+	// 系统里的虚拟 HID 设备（远程桌面、驱动自己造的键盘）认不出总线，调用方靠它把它们筛掉。
+	Bus string
 }
 
 var initOnce struct {
 	once sync.Once
 	err  error
 }
+
+var enumMu sync.Mutex
 
 func ensureInit() error {
 	initOnce.once.Do(func() { initOnce.err = gohid.Init() })
@@ -53,6 +58,9 @@ func Enumerate() ([]Info, error) {
 	if err := ensureInit(); err != nil {
 		return nil, fmt.Errorf("初始化 hidapi 失败: %w", err)
 	}
+	// 找设备的循环和界面的键盘列表会同时来枚举，hidapi 没保证枚举可以并发
+	enumMu.Lock()
+	defer enumMu.Unlock()
 
 	var out []Info
 	// 0, 0 表示不按 VID/PID 过滤，列出全部
@@ -66,6 +74,7 @@ func Enumerate() ([]Info, error) {
 			Product:      i.ProductStr,
 			Manufacturer: i.MfrStr,
 			Serial:       i.SerialNbr,
+			Bus:          busName(i.BusType),
 		})
 		return nil
 	})
@@ -73,6 +82,20 @@ func Enumerate() ([]Info, error) {
 		return nil, fmt.Errorf("枚举 HID 设备失败: %w", err)
 	}
 	return out, nil
+}
+
+func busName(b gohid.BusType) string {
+	switch b {
+	case gohid.BusUSB:
+		return "usb"
+	case gohid.BusBluetooth:
+		return "bluetooth"
+	case gohid.BusI2C:
+		return "i2c"
+	case gohid.BusSPI:
+		return "spi"
+	}
+	return ""
 }
 
 // Device 是一个打开的 HID 接口。

@@ -17,13 +17,35 @@ type fakeKeyboard struct {
 	lib      *layout.Library
 	dev      KeyboardDevice
 	selected string
+	ports    []KeyboardPort
+	viewing  string
+}
+
+func (f *fakeKeyboard) Ports() []KeyboardPort { return append([]KeyboardPort(nil), f.ports...) }
+func (f *fakeKeyboard) Viewing() string       { return f.viewing }
+func (f *fakeKeyboard) View(id string) error  { f.viewing = id; return nil }
+func (f *fakeKeyboard) SelectFor(id, profile string) error {
+	for i := range f.ports {
+		if f.ports[i].ID == id {
+			f.ports[i].Profile = profile
+		}
+	}
+	return nil
+}
+func (f *fakeKeyboard) Hide(id string, hidden bool) error {
+	for i := range f.ports {
+		if f.ports[i].ID == id {
+			f.ports[i].Hidden = hidden
+		}
+	}
+	return nil
 }
 
 func (f *fakeKeyboard) Library() *layout.Library { return f.lib }
 func (f *fakeKeyboard) Device() KeyboardDevice   { return f.dev }
 func (f *fakeKeyboard) Selected() string         { return f.selected }
 func (f *fakeKeyboard) Select(id string) error   { f.selected = id; return nil }
-func (f *fakeKeyboard) Surfaces(p layout.Profile) []SurfaceInfo {
+func (f *fakeKeyboard) Surfaces(p layout.Profile, _ bool) []SurfaceInfo {
 	var out []SurfaceInfo
 	for _, m := range p.Modules {
 		if m.Type == layout.ModuleMatrix {
@@ -35,9 +57,9 @@ func (f *fakeKeyboard) Surfaces(p layout.Profile) []SurfaceInfo {
 	}
 	return out
 }
-func (f *fakeKeyboard) Render(p layout.Profile, _ time.Time) map[string]Picture {
+func (f *fakeKeyboard) Render(p layout.Profile, _ bool, _ time.Time) map[string]Picture {
 	out := map[string]Picture{}
-	for _, si := range f.Surfaces(p) {
+	for _, si := range f.Surfaces(p, false) {
 		out[si.ID] = Picture{W: si.W, H: si.H, Pix: make([]core.RGB, si.W*si.H)}
 	}
 	return out

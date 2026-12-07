@@ -120,7 +120,12 @@ func start(version string, web fs.FS, desktop bool) (*App, error) {
 
 	agg := core.NewAggregator()
 	store := rules.NewStore(set, config.SaveRules)
-	scr := &screen{agg: agg, rules: store, cfg: cfg, lib: lib}
+	// 键盘选择读不出来同理：当作没选过，界面照常可用
+	kbs, err := config.LoadKeyboards()
+	if err != nil {
+		log.Printf("%v", err)
+	}
+	scr := &screen{agg: agg, rules: store, cfg: cfg, lib: lib, kbs: kbs}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &App{
@@ -247,9 +252,11 @@ type screen struct {
 	agg   *core.Aggregator
 	rules *rules.Store
 	lib   *layout.Library
+	scan  scanner
 
 	mu      sync.Mutex
 	cfg     config.Config
+	kbs     config.Keyboards
 	kb      device.Sink
 	runner  *runner.Runner
 	waiting error
@@ -445,10 +452,16 @@ func (s *screen) Select(id string) error {
 
 // surfaces 是一份键盘文件加上已连接设备报的面：设备报了的用设备的规格
 // （它才是真的），键盘文件里有而设备没报的照样列出来，界面靠它们预览。
-func (s *screen) surfaces(p layout.Profile) []device.Surface {
-	s.mu.Lock()
-	kb := s.kb
-	s.mu.Unlock()
+//
+// held 为假表示界面在看的不是接管着的那把，这时不能把接管设备的面混进来，
+// 否则一把普通键盘的平面图上会凭空多出一块点阵屏。
+func (s *screen) surfaces(p layout.Profile, held bool) []device.Surface {
+	var kb device.Sink
+	if held {
+		s.mu.Lock()
+		kb = s.kb
+		s.mu.Unlock()
+	}
 
 	var out []device.Surface
 	seen := map[string]bool{}
@@ -498,8 +511,8 @@ func profileSurfaces(p layout.Profile) []device.Surface {
 }
 
 // Surfaces 实现 api.Keyboard。
-func (s *screen) Surfaces(p layout.Profile) []api.SurfaceInfo {
-	sfs := s.surfaces(p)
+func (s *screen) Surfaces(p layout.Profile, held bool) []api.SurfaceInfo {
+	sfs := s.surfaces(p, held)
 	out := make([]api.SurfaceInfo, 0, len(sfs))
 	for _, sf := range sfs {
 		out = append(out, api.SurfaceInfo{ID: sf.ID, Kind: string(sf.Kind), W: sf.Caps.Width, H: sf.Caps.Height})
@@ -508,14 +521,14 @@ func (s *screen) Surfaces(p layout.Profile) []api.SurfaceInfo {
 }
 
 // Render 实现 api.Keyboard。和 Frame 一样是按同一套规则现算的。
-func (s *screen) Render(p layout.Profile, now time.Time) map[string]api.Picture {
+func (s *screen) Render(p layout.Profile, held bool, now time.Time) map[string]api.Picture {
 	in, since := s.rules.Resolve(s.agg.Snapshot(now), now)
 	var elapsed time.Duration
 	if !since.IsZero() {
 		elapsed = now.Sub(since)
 	}
 	out := map[string]api.Picture{}
-	for _, sf := range s.surfaces(p) {
+	for _, sf := range s.surfaces(p, held) {
 		out[sf.ID] = picture(render.RenderSurface(in, sf, elapsed))
 	}
 	return out

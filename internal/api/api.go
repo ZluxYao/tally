@@ -185,6 +185,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/keys", s.authed(s.handleGetKeys))
 	mux.HandleFunc("PUT /v1/keys", s.authed(s.handlePutKeys))
 	mux.HandleFunc("GET /v1/keyboards", s.authed(s.handleGetKeyboards))
+	mux.HandleFunc("PUT /v1/keyboards/{id}", s.authed(s.handlePutKeyboardPort))
 	mux.HandleFunc("GET /v1/keyboard", s.authed(s.handleGetKeyboard))
 	mux.HandleFunc("PUT /v1/keyboard", s.authed(s.handlePutKeyboard))
 	mux.HandleFunc("GET /v1/keyboard/frame", s.authed(s.handleKeyboardFrame))

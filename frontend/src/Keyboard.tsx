@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { api, isMissingEndpoint, token, type ChatStatus, type Diag, type KeyboardInfo, type KeyboardList, type SurfaceInfo, type Tier } from './api'
+import { api, isMissingEndpoint, token, type ChatStatus, type Diag, type KeyboardDevice, type KeyboardInfo, type KeyboardList, type SurfaceInfo, type Tier } from './api'
 import { KeyboardMap } from './KeyboardMap'
 import { Matrix } from './Matrix'
 import { usePoll } from './poll'
@@ -30,6 +30,10 @@ export function Keyboard({ diag, diagError, onNotice }: Props) {
   const legacy = !info && isMissingEndpoint(infoError)
   const [kbFrame] = usePoll(api.keyboardFrame, FRAME_MS, !!info)
   const [oldFrame] = usePoll(api.frame, FRAME_MS, legacy)
+  // 插拔键盘要能在列表里看到，所以和键盘信息一个节奏
+  const [list, , setList] = usePoll<KeyboardList>(api.keyboards, INFO_MS, !!info)
+  // 在看的不是 tally 控制着的那把：平面图只是预览，文案不能再说「已连接」
+  const other = !!info?.device && !info.device.held
 
   const kind = diag?.state.kind ?? 'idle'
   const dev = diag?.device
@@ -40,12 +44,16 @@ export function Keyboard({ diag, diagError, onNotice }: Props) {
     <div className="grid gap-8">
       <header className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
         <div className="min-w-0">
-          <h1 className="text-3xl leading-tight font-semibold tracking-tight">{info?.profile.name ?? (legacy ? '键盘' : '…')}</h1>
+          <h1 className="text-3xl leading-tight font-semibold tracking-tight">
+            {(other && info?.device?.name) || info?.profile.name || (legacy ? '键盘' : '…')}
+          </h1>
           <p className="mt-1 flex items-center gap-2 text-sm">
             <span className={`size-2 rounded-full ${connected ? 'bg-emerald-500' : 'bg-line'}`} aria-hidden />
             {diagError
               ? diagError.message
-              : connected
+              : other
+                ? `插着，但 tally 还不会控制它 · 按「${info?.profile.name ?? '通用配列'}」预览`
+                : connected
                 ? `已连接${dev?.device_id ? ` · ${dev.device_id}` : ''}`
                 : '没连上。插上后会自动接管。'}
           </p>
@@ -53,7 +61,20 @@ export function Keyboard({ diag, diagError, onNotice }: Props) {
         {info && <TierBadge tier={info.tier} />}
       </header>
 
-      {info && <LiveNote info={info} reason={dev?.reason} />}
+      {info && list?.devices && (
+        <DeviceList
+          devices={list.devices}
+          viewing={info.device?.id ?? ''}
+          onView={(k) => {
+            setInfo(k)
+            api.keyboards().then(setList, () => {})
+          }}
+          onList={setList}
+          onNotice={onNotice}
+        />
+      )}
+
+      {info && <LiveNote info={info} reason={other ? 'tally 还不会控制这把键盘的灯。有了它的驱动或通用灯光通道之后才会真的亮。' : dev?.reason} />}
       {legacy && (
         <p className="rounded-xl border border-amber-600/30 bg-amber-50 px-4 py-3 text-sm text-amber-900">
           正在运行的 tally 版本较旧，还不会描述键盘的样子，这里只能显示点阵屏。更新 tally 后会显示整把键盘。
@@ -76,7 +97,9 @@ export function Keyboard({ diag, diagError, onNotice }: Props) {
         )}
       </figure>
 
-      {info && (info.profile.kind === 'template' || !info.connected) && <ProfilePicker current={info.profile.id} onPicked={setInfo} onNotice={onNotice} />}
+      {info && list && (info.profile.kind === 'template' || !info.connected) && (
+        <ProfilePicker list={list} current={info.profile.id} remembered={!!info.device} onPicked={setInfo} onNotice={onNotice} />
+      )}
 
       <section aria-live="polite">
         <h2 className="text-4xl leading-none font-semibold tracking-tight">
@@ -156,10 +179,109 @@ function SurfaceChip({ s, live }: { s: SurfaceInfo; live: boolean }) {
   )
 }
 
-function ProfilePicker({ current, onPicked, onNotice }: { current: string; onPicked: (k: KeyboardInfo) => void; onNotice: (m: string) => void }) {
-  const [list] = usePoll<KeyboardList>(api.keyboards, 30000)
+/** 已连接的键盘。只有一把、也没藏过东西时不出现，免得给只有一把键盘的人添一行没用的东西。 */
+function DeviceList({
+  devices,
+  viewing,
+  onView,
+  onList,
+  onNotice,
+}: {
+  devices: KeyboardDevice[]
+  viewing: string
+  onView: (k: KeyboardInfo) => void
+  onList: (l: KeyboardList) => void
+  onNotice: (m: string) => void
+}) {
   const [busy, setBusy] = useState(false)
-  if (!list || list.profiles.length === 0) return null
+  const shown = devices.filter((d) => !d.hidden)
+  const hidden = devices.filter((d) => d.hidden)
+  if (shown.length < 2 && hidden.length === 0) return null
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true)
+    try {
+      await fn()
+      onNotice('')
+    } catch (e) {
+      onNotice((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const view = (id: string) => run(async () => onView(await api.viewKeyboard(id)))
+  const hide = (id: string, h: boolean) =>
+    run(async () => {
+      onList(await api.hideKeyboard(id, h))
+      // 藏掉的可能正是在看的那把，键盘信息跟着重取
+      onView(await api.keyboard())
+    })
+  const label = (d: KeyboardDevice) => d.name || `未命名设备 ${d.id}`
+  return (
+    <section aria-label="已连接的键盘" className="grid gap-2">
+      <ul className="flex flex-wrap gap-2">
+        {shown.map((d) => {
+          const on = d.id === viewing
+          return (
+            <li key={d.id} className={`flex items-stretch overflow-hidden rounded-xl border bg-white ${on ? 'border-ink' : 'border-line'}`}>
+              <button
+                type="button"
+                disabled={busy}
+                aria-pressed={on}
+                onClick={() => view(d.id)}
+                className="grid gap-0.5 px-3 py-2 text-left text-sm hover:bg-plate disabled:opacity-60"
+              >
+                <span className="font-medium">{label(d)}</span>
+                <span className="text-xs text-dim">
+                  {d.held ? 'tally 控制中' : '仅预览'} · {d.adapted ? d.profile : d.profile ? `通用 · ${d.profile}` : '通用 · 还没选配列'}
+                </span>
+              </button>
+              {!d.held && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => hide(d.id, true)}
+                  title="这不是键盘，从列表里藏掉"
+                  aria-label={`把 ${label(d)} 从列表里藏掉`}
+                  className="border-l border-line px-2 text-dim hover:bg-plate hover:text-ink disabled:opacity-60"
+                >
+                  ×
+                </button>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+      {hidden.length > 0 && (
+        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-dim">
+          <span>已藏掉：</span>
+          {hidden.map((d) => (
+            <button key={d.id} type="button" disabled={busy} onClick={() => hide(d.id, false)} className="underline hover:text-ink" title="放回列表">
+              {label(d)}
+            </button>
+          ))}
+        </p>
+      )}
+      <p className="text-xs text-dim">鼠标接收器有时也会被当成键盘列出来，点 × 藏掉就行。</p>
+    </section>
+  )
+}
+
+function ProfilePicker({
+  list,
+  current,
+  remembered,
+  onPicked,
+  onNotice,
+}: {
+  list: KeyboardList
+  current: string
+  /** 选择会记在这把键盘名下 */
+  remembered: boolean
+  onPicked: (k: KeyboardInfo) => void
+  onNotice: (m: string) => void
+}) {
+  const [busy, setBusy] = useState(false)
+  if (list.profiles.length === 0) return null
   const pick = async (id: string) => {
     setBusy(true)
     try {
@@ -178,7 +300,7 @@ function ProfilePicker({ current, onPicked, onNotice }: { current: string; onPic
       <label htmlFor="profile" className="font-medium">
         配列
       </label>
-      <select id="profile" className={SELECT} disabled={busy} value={list.selected || current} onChange={(e) => pick(e.target.value)}>
+      <select id="profile" className={SELECT} disabled={busy} value={current} onChange={(e) => pick(e.target.value)}>
         {devices.length > 0 && (
           <optgroup label="适配过的键盘">
             {devices.map((p) => (
@@ -198,7 +320,9 @@ function ProfilePicker({ current, onPicked, onNotice }: { current: string; onPic
           </optgroup>
         )}
       </select>
-      <span className="text-dim">没认出你的键盘，选一个长得最像的，就能在上面预览灯效。</span>
+      <span className="text-dim">
+        没认出这把键盘，选一个长得最像的，就能在上面预览灯效。{remembered && '选过一次会记住，下次插上自动用。'}
+      </span>
     </section>
   )
 }

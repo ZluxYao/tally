@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"time"
 
 	"github.com/ZluxYao/tally/internal/layout"
@@ -30,6 +31,25 @@ type KeyboardDevice struct {
 	Live []string
 }
 
+// KeyboardPort 是电脑上插着的一把像键盘的设备，不管 tally 会不会控制它。
+//
+// ID 是 "vid:pid" 四位小写十六进制。不用序列号和设备路径：序列号是可识别信息，
+// 路径重新插拔就变。代价是两把一模一样的键盘会并成一条，可以接受。
+type KeyboardPort struct {
+	ID       string
+	VID, PID uint16
+	// Name 是设备自己报的产品名，可能是空的。
+	Name string
+	// Held 表示驱动正接管着它。
+	Held bool
+	// Profile 是用户给这把键盘选的键盘文件 id，没选过是空串。
+	Profile string
+	// Hidden 表示用户把它从列表里藏掉了（比如其实是鼠标接收器）。
+	Hidden bool
+}
+
+var portIDPattern = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{4}$`)
+
 // SurfaceInfo 是一个面的规格。keys 面的 W 是灯数、H 为 1。
 type SurfaceInfo struct {
 	ID   string
@@ -47,18 +67,29 @@ type Keyboard interface {
 	// Device 返回当前设备的情况。
 	Device() KeyboardDevice
 	// Selected 返回用户手选的键盘文件 id，没选过是空串。
+	// 它不跟着哪把键盘走，是一把键盘都没插时的选择。
 	Selected() string
 	// Select 记下用户手选的键盘文件并落盘，空串表示清掉。
 	Select(id string) error
-	// Surfaces 返回这份键盘文件加上已连接设备报的面，按同一个 id 去重。
-	// ok 为假（没有任何键盘文件）时 p 是零值，只剩设备自己报的面。
-	Surfaces(p layout.Profile) []SurfaceInfo
-	// Render 返回 now 这一刻 Surfaces(p) 里每个面的画面，键是面 id。
+	// Ports 返回电脑上插着的键盘，包括被藏掉的；顺序要稳定。
+	Ports() []KeyboardPort
+	// Viewing 返回用户在界面上点选的那把的 ID，空串表示跟着接管的那把走。
+	Viewing() string
+	// View 记下界面在看哪一把并落盘。
+	View(id string) error
+	// SelectFor 记下某一把键盘用哪份键盘文件并落盘，profile 为空表示清掉。
+	SelectFor(id, profile string) error
+	// Hide 把一把设备藏掉或者放回列表，并落盘。
+	Hide(id string, hidden bool) error
+	// Surfaces 返回这份键盘文件的面；held 为真时再并上接管着的设备报的面，
+	// 按同一个 id 去重。没有任何键盘文件时 p 是零值，只剩设备自己报的面。
+	Surfaces(p layout.Profile, held bool) []SurfaceInfo
+	// Render 返回 now 这一刻 Surfaces(p, held) 里每个面的画面，键是面 id。
 	// keys 面的像素按键盘文件里的 led 下标排列。
-	Render(p layout.Profile, now time.Time) map[string]Picture
+	Render(p layout.Profile, held bool, now time.Time) map[string]Picture
 }
 
-// PickProfile 决定当前用哪份键盘文件：已连接设备按 VID / PID 匹配到的 >
+// PickProfile 决定当前用哪份键盘文件：设备按 VID / PID 匹配到的 >
 // 用户手选的 > 库里第一个模板 > 库里第一份。库是空的时返回 false。
 //
 // 设备匹配排最前：用户手选是「没认出来时的权宜之计」，插上一把认得的键盘之后
@@ -67,7 +98,8 @@ func PickProfile(lib *layout.Library, dev KeyboardDevice, selected string) (layo
 	if lib == nil {
 		return layout.Profile{}, false
 	}
-	if dev.Connected && dev.USB {
+	// 不看 Connected：插着但没被接管的键盘照样该认出来
+	if dev.USB {
 		if p, ok := lib.Match(dev.VID, dev.PID); ok {
 			return p, true
 		}
@@ -89,10 +121,76 @@ func PickProfile(lib *layout.Library, dev KeyboardDevice, selected string) (layo
 	return layout.Profile{}, false
 }
 
-func (s *Server) currentProfile() (layout.Profile, bool, KeyboardDevice) {
+// viewedPort 决定界面现在看的是哪一把：用户点选的（还插着、没被藏掉）>
+// 接管着的那把 > 列表里第一把。一把都没有时返回 nil，退回「没插键盘」的老行为。
+func viewedPort(ports []KeyboardPort, want string) *KeyboardPort {
+	var held, first *KeyboardPort
+	for i := range ports {
+		p := &ports[i]
+		if p.Hidden {
+			continue
+		}
+		if p.ID == want {
+			return p
+		}
+		if p.Held && held == nil {
+			held = p
+		}
+		if first == nil {
+			first = p
+		}
+	}
+	if held != nil {
+		return held
+	}
+	return first
+}
+
+// currentProfile 算出界面现在看的那把键盘、它的设备状态和该画的键盘文件。
+//
+// 看的不是接管着的那把时，dev.Connected 一定是假：平面图画得出来不等于灯能亮，
+// 档位和各个面的 live 都靠它如实降成「仅预览」。
+func (s *Server) currentProfile() (layout.Profile, bool, KeyboardDevice, *KeyboardPort) {
 	dev := s.keyboard.Device()
-	p, ok := PickProfile(s.keyboard.Library(), dev, s.keyboard.Selected())
-	return p, ok, dev
+	selected := s.keyboard.Selected()
+	port := viewedPort(s.keyboard.Ports(), s.keyboard.Viewing())
+	if port != nil {
+		if !port.Held {
+			dev = KeyboardDevice{USB: true, VID: port.VID, PID: port.PID}
+		}
+		if port.Profile != "" {
+			selected = port.Profile
+		}
+	}
+	p, ok := PickProfile(s.keyboard.Library(), dev, selected)
+	return p, ok, dev, port
+}
+
+// portView 是一把已连接键盘在 JSON 里的样子。
+type portView struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Held 为真才是 tally 真的在控制的那把。
+	Held   bool `json:"held"`
+	Hidden bool `json:"hidden"`
+	// Adapted 表示库里有按 VID / PID 对上的键盘文件。
+	Adapted bool `json:"adapted"`
+	// Profile 是这把键盘现在会用的键盘文件名字；没适配也没选过时是空串。
+	Profile string `json:"profile"`
+}
+
+func (s *Server) portView(p KeyboardPort) portView {
+	v := portView{ID: p.ID, Name: p.Name, Held: p.Held, Hidden: p.Hidden}
+	lib := s.keyboard.Library()
+	if m, ok := lib.Match(p.VID, p.PID); ok {
+		v.Adapted, v.Profile = true, m.Name
+		if v.Name == "" {
+			v.Name = m.Name
+		}
+	} else if c, ok := lib.Get(p.Profile); ok {
+		v.Profile = c.Name
+	}
+	return v
 }
 
 func (s *Server) needKeyboard(w http.ResponseWriter) bool {
@@ -103,8 +201,9 @@ func (s *Server) needKeyboard(w http.ResponseWriter) bool {
 	return true
 }
 
-// handleGetKeyboards 是 GET /v1/keyboards：列出全部键盘文件。
-// selected 是**当前实际在用的**那一份（可能是自动匹配到的），界面高亮它。
+// handleGetKeyboards 是 GET /v1/keyboards：列出全部键盘文件和已连接的键盘。
+// selected 是**当前实际在用的**那一份（可能是自动匹配到的），界面高亮它；
+// viewing 是界面实际在看的那把键盘的 id，一把都没有时是空串。
 func (s *Server) handleGetKeyboards(w http.ResponseWriter, r *http.Request) {
 	if !s.needKeyboard(w) {
 		return
@@ -119,12 +218,21 @@ func (s *Server) handleGetKeyboards(w http.ResponseWriter, r *http.Request) {
 	for _, p := range all {
 		out = append(out, item{ID: p.ID, Name: p.Name, Kind: p.Kind})
 	}
-	cur, ok, _ := s.currentProfile()
+	cur, ok, _, port := s.currentProfile()
 	sel := ""
 	if ok {
 		sel = cur.ID
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"profiles": out, "selected": sel})
+	ports := s.keyboard.Ports()
+	devices := make([]portView, 0, len(ports))
+	for _, p := range ports {
+		devices = append(devices, s.portView(p))
+	}
+	viewing := ""
+	if port != nil {
+		viewing = port.ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"profiles": out, "selected": sel, "devices": devices, "viewing": viewing})
 }
 
 // surfaceView 是 /v1/keyboard 里一个面的形状：matrix 面带 w/h，keys 面带 count。
@@ -138,7 +246,7 @@ type surfaceView struct {
 }
 
 func (s *Server) writeKeyboard(w http.ResponseWriter) {
-	p, ok, dev := s.currentProfile()
+	p, ok, dev, port := s.currentProfile()
 	tier := TierPreview
 	if dev.Connected {
 		tier = TierNative
@@ -147,7 +255,7 @@ func (s *Server) writeKeyboard(w http.ResponseWriter) {
 	for _, id := range dev.Live {
 		live[id] = dev.Connected
 	}
-	infos := s.keyboard.Surfaces(p)
+	infos := s.keyboard.Surfaces(p, dev.Connected)
 	surfaces := make([]surfaceView, 0, len(infos))
 	for _, si := range infos {
 		v := surfaceView{ID: si.ID, Kind: si.Kind, Live: live[si.ID]}
@@ -162,7 +270,12 @@ func (s *Server) writeKeyboard(w http.ResponseWriter) {
 	if ok {
 		profile = p
 	}
+	var device any // 一把键盘都没插时是 null
+	if port != nil {
+		device = s.portView(*port)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"device":    device,
 		"profile":   profile,
 		"connected": dev.Connected,
 		"tier":      tier,
@@ -177,32 +290,92 @@ func (s *Server) handleGetKeyboard(w http.ResponseWriter, r *http.Request) {
 	s.writeKeyboard(w)
 }
 
-// handlePutKeyboard 是 PUT /v1/keyboard：用户手选键盘文件。
-// 设备自动匹配到的时候选了也照存，只是暂时不起作用，拔掉设备后就用它。
+// handlePutKeyboard 是 PUT /v1/keyboard：切换界面看哪一把键盘（device），
+// 或者给正在看的这把选键盘文件（profile）。两个可以一起给，先切再选。
+//
+// 选的键盘文件记在正在看的那把键盘名下，下次插上自动用；一把都没插时记成全局的。
+// 设备自动匹配到的时候选了也照存，只是不起作用。
 func (s *Server) handlePutKeyboard(w http.ResponseWriter, r *http.Request) {
 	if !s.needKeyboard(w) {
 		return
 	}
 	var req struct {
+		Device  *string `json:"device"`
 		Profile *string `json:"profile"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Profile == nil {
-		writeError(w, http.StatusBadRequest, `请求体要像 {"profile":"atk-yogo75pro"}，id 从 GET /v1/keyboards 里挑。`)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || (req.Profile == nil && req.Device == nil) {
+		writeError(w, http.StatusBadRequest, `请求体要像 {"profile":"template-87"} 或 {"device":"373b:11ff"}，可选的值见 GET /v1/keyboards。`)
 		return
 	}
-	id := *req.Profile
-	if id != "" {
-		if _, ok := s.keyboard.Library().Get(id); !ok {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("没有 id 为 %q 的键盘文件，可选的见 GET /v1/keyboards。", id))
+	// 先把两个都校验完再动手，免得切了键盘才发现键盘文件 id 是错的
+	if req.Device != nil && *req.Device != "" {
+		ok := false
+		for _, p := range s.keyboard.Ports() {
+			ok = ok || (p.ID == *req.Device && !p.Hidden)
+		}
+		if !ok {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("没有插着 id 为 %q 的键盘，现在插着的见 GET /v1/keyboards。", *req.Device))
 			return
 		}
 	}
-	if err := s.keyboard.Select(id); err != nil {
-		writeError(w, http.StatusInternalServerError, "键盘选择没保存成功："+err.Error())
-		return
+	if req.Profile != nil && *req.Profile != "" {
+		if _, ok := s.keyboard.Library().Get(*req.Profile); !ok {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("没有 id 为 %q 的键盘文件，可选的见 GET /v1/keyboards。", *req.Profile))
+			return
+		}
+	}
+	if req.Device != nil {
+		if err := s.keyboard.View(*req.Device); err != nil {
+			writeError(w, http.StatusInternalServerError, "键盘选择没保存成功："+err.Error())
+			return
+		}
+	}
+	if req.Profile != nil {
+		var err error
+		if port := viewedPort(s.keyboard.Ports(), s.keyboard.Viewing()); port != nil {
+			err = s.keyboard.SelectFor(port.ID, *req.Profile)
+		} else {
+			err = s.keyboard.Select(*req.Profile)
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "键盘选择没保存成功："+err.Error())
+			return
+		}
 	}
 	s.writeKeyboard(w)
+}
+
+// handlePutKeyboardPort 是 PUT /v1/keyboards/{id}：把一把设备从列表里藏掉或放回来。
+//
+// 很多鼠标接收器也报一个键盘接口，光靠 USB 信息分不出来，只能让用户自己说。
+// 不要求设备此刻插着：藏掉之后拔了，也得能在不插回来的情况下放回列表。
+func (s *Server) handlePutKeyboardPort(w http.ResponseWriter, r *http.Request) {
+	if !s.needKeyboard(w) {
+		return
+	}
+	id := r.PathValue("id")
+	var req struct {
+		Hidden *bool `json:"hidden"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Hidden == nil || !portIDPattern.MatchString(id) {
+		writeError(w, http.StatusBadRequest, `地址里的 id 要像 373b:11ff，请求体要像 {"hidden":true}。`)
+		return
+	}
+	if *req.Hidden {
+		for _, p := range s.keyboard.Ports() {
+			if p.ID == id && p.Held {
+				writeError(w, http.StatusBadRequest, "tally 正控制着这把键盘，不能藏掉。")
+				return
+			}
+		}
+	}
+	if err := s.keyboard.Hide(id, *req.Hidden); err != nil {
+		writeError(w, http.StatusInternalServerError, "没保存成功："+err.Error())
+		return
+	}
+	s.handleGetKeyboards(w, r)
 }
 
 // keyFrameView 是 /v1/keyboard/frame 里一个面的画面。
@@ -221,12 +394,12 @@ func (s *Server) handleKeyboardFrame(w http.ResponseWriter, r *http.Request) {
 	if !s.needKeyboard(w) {
 		return
 	}
-	p, _, dev := s.currentProfile()
+	p, _, dev, _ := s.currentProfile()
 	kinds := make(map[string]string)
-	for _, si := range s.keyboard.Surfaces(p) {
+	for _, si := range s.keyboard.Surfaces(p, dev.Connected) {
 		kinds[si.ID] = si.Kind
 	}
-	pics := s.keyboard.Render(p, time.Now())
+	pics := s.keyboard.Render(p, dev.Connected, time.Now())
 	out := make(map[string]keyFrameView, len(pics))
 	for id, pic := range pics {
 		v := keyFrameView{Pix: encodePix(pic)}

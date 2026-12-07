@@ -162,7 +162,24 @@ export interface SurfaceInfo {
   live: boolean
 }
 
+/** 电脑上插着的一把像键盘的设备，不管 tally 会不会控制它。 */
+export interface KeyboardDevice {
+  /** "vid:pid"，四位小写十六进制 */
+  id: string
+  /** 设备自己报的名字，可能是空的 */
+  name: string
+  /** tally 真的在控制的那把 */
+  held: boolean
+  hidden: boolean
+  /** 有专门的键盘文件 */
+  adapted: boolean
+  /** 现在用的键盘文件名字；没适配也没选过时是空串 */
+  profile: string
+}
+
 export interface KeyboardInfo {
+  /** 界面正在看的那把；一把都没插、或者后端较旧时没有 */
+  device?: KeyboardDevice | null
   profile: Profile
   connected: boolean
   tier: Tier
@@ -172,6 +189,9 @@ export interface KeyboardInfo {
 export interface KeyboardList {
   profiles: { id: string; name: string; kind: 'device' | 'template' }[]
   selected: string
+  /** 旧版后端没有下面两个 */
+  devices?: KeyboardDevice[]
+  viewing?: string
 }
 
 /** 一个面的一帧。matrix 面有 w、h，按行优先；keys 面有 count，按灯下标排。 */
@@ -233,5 +253,7 @@ export const api = {
   keyboards: () => call<KeyboardList>('GET', '/v1/keyboards'),
   keyboard: () => call<KeyboardInfo>('GET', '/v1/keyboard'),
   selectKeyboard: (profile: string) => call<KeyboardInfo>('PUT', '/v1/keyboard', { profile }),
+  viewKeyboard: (device: string) => call<KeyboardInfo>('PUT', '/v1/keyboard', { device }),
+  hideKeyboard: (id: string, hidden: boolean) => call<KeyboardList>('PUT', `/v1/keyboards/${id}`, { hidden }),
   keyboardFrame: () => call<KeyboardFrame>('GET', '/v1/keyboard/frame'),
 }
