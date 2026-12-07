@@ -65,7 +65,7 @@ type Stats struct {
 	VerifyErrs int64
 	LastKind   core.Kind
 	LastPushAt time.Time
-	// LastLit 是最后一帧点亮了多少格。
+	// LastLit 是最后一帧点亮了多少格，多个面时是各面最后一帧加起来。
 	//
 	// 这个数字看着无聊，但它是唯一能从外面分辨「在推一帧黑屏」和
 	// 「在推一帧有内容的画面」的证据。前身项目正是靠它发现状态一直是 idle 的。
@@ -73,17 +73,24 @@ type Stats struct {
 	LastErr string
 }
 
-// Runner 是一条渲染循环。一个 Runner 对应一台设备。
+// Runner 是一条渲染循环。一个 Runner 对应一台设备，带着它的全部面。
+//
+// 一台设备一条循环而不是一个面一条：Verify 是按设备核对的，接管状态掉了，
+// 所有面一起黑；而且同一台设备的命令要串行发，分开跑只会在驱动的锁上排队。
 type Runner struct {
-	agg  *core.Aggregator
-	sink device.Sink
-	opt  Options
+	agg      *core.Aggregator
+	sink     device.Sink
+	surfaces []device.Surface
+	opt      Options
 
 	mu    sync.Mutex
 	stats Stats
-	// last 是上一帧真正推上屏的像素，用来去重。
-	// nil 表示「不确定屏上是什么」，下一帧必推。
-	last []core.RGB
+	// last 是每个面上一帧真正推上去的像素，用来去重，下标和 surfaces 对应。
+	// nil 表示「不确定面上是什么」，下一帧必推。各面分开去重：
+	// 点阵屏的对号画完就定住了，背光还在呼吸，混在一起比的话谁都跳不过去。
+	last [][]core.RGB
+	// lit 是每个面最后一帧点亮了多少格，加起来就是 Stats.LastLit。
+	lit []int
 	// fails 是连续失败次数，任何一次成功的推帧或核对都会清零。
 	fails int
 }
@@ -93,10 +100,16 @@ func New(agg *core.Aggregator, sink device.Sink, opt Options) *Runner {
 	if opt.Rules == nil {
 		opt.Rules = rules.NewStore(rules.Default(), nil)
 	}
+	// 面是接管时定下的，循环期间不变；驱动要是中途多出一个面，得重新接管
+	surfaces := sink.Surfaces()
 	if opt.FPS <= 0 {
-		if fps := sink.Caps().MaxFPS; fps > 0 {
-			opt.FPS = fps
-		} else {
+		// 取各面里最低的上限：一条循环一个节拍，按最快的那个面跑会把慢的那个推爆
+		for _, sf := range surfaces {
+			if fps := sf.Caps.MaxFPS; fps > 0 && (opt.FPS <= 0 || fps < opt.FPS) {
+				opt.FPS = fps
+			}
+		}
+		if opt.FPS <= 0 {
 			opt.FPS = defaultFPS
 		}
 	}
@@ -104,10 +117,13 @@ func New(agg *core.Aggregator, sink device.Sink, opt Options) *Runner {
 		opt.VerifyEvery = defaultVerifyEvery
 	}
 	return &Runner{
-		agg:   agg,
-		sink:  sink,
-		opt:   opt,
-		stats: Stats{StartedAt: time.Now()},
+		agg:      agg,
+		sink:     sink,
+		surfaces: surfaces,
+		opt:      opt,
+		stats:    Stats{StartedAt: time.Now()},
+		last:     make([][]core.RGB, len(surfaces)),
+		lit:      make([]int, len(surfaces)),
 	}
 }
 
@@ -168,7 +184,7 @@ func (r *Runner) verify(ctx context.Context) {
 	// 设备可能刚刚被 Verify 内部重新接管过，屏上的画面已经没了。
 	// 这时候要是因为「要推的帧和上次一样」而跳过，屏幕就一直黑着，
 	// 而计数器里 Ticks 在涨、错误是零——最难查的那种故障。宁可多推一帧。
-	r.last = nil
+	clear(r.last)
 }
 
 // step 渲染并推一帧。
@@ -183,36 +199,48 @@ func (r *Runner) step(ctx context.Context, now time.Time) {
 		elapsed = now.Sub(since)
 	}
 
-	f := render.Render(in, r.sink.Caps(), elapsed)
-
 	r.mu.Lock()
 	r.stats.Ticks++
 	r.stats.LastKind = agg.Kind
-	if slices.Equal(r.last, f.Pix) {
+	r.mu.Unlock()
+
+	for i, sf := range r.surfaces {
+		r.push(ctx, i, sf, render.RenderSurface(in, sf, elapsed), now)
+	}
+}
+
+// push 把一帧推到第 i 个面上，和这个面的上一帧一样就跳过。
+func (r *Runner) push(ctx context.Context, i int, sf device.Surface, f device.Frame, now time.Time) {
+	r.mu.Lock()
+	if slices.Equal(r.last[i], f.Pix) {
 		r.stats.Deduped++
 		r.mu.Unlock()
 		return
 	}
-	r.last = slices.Clone(f.Pix)
+	r.last[i] = slices.Clone(f.Pix)
 	r.mu.Unlock()
 
 	// 推帧放在锁外：持锁期间不做 I/O
-	err := r.sink.Show(ctx, f)
+	err := r.sink.Show(ctx, sf.ID, f)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err != nil {
 		r.stats.PushErrs++
-		r.stats.LastErr = err.Error()
-		// 这一帧并没真的上屏，把缓存作废，免得下一轮以为「和屏上一样」而跳过
-		r.last = nil
+		r.stats.LastErr = fmt.Sprintf("%s: %v", sf.ID, err)
+		// 这一帧并没真的上去，把缓存作废，免得下一轮以为「和面上一样」而跳过
+		r.last[i] = nil
 		r.fails++
 		return
 	}
 	r.fails = 0
 	r.stats.Pushes++
 	r.stats.LastPushAt = now
-	r.stats.LastLit = lit(f.Pix)
+	r.lit[i] = lit(f.Pix)
+	r.stats.LastLit = 0
+	for _, n := range r.lit {
+		r.stats.LastLit += n
+	}
 }
 
 // Stats 返回当前运行计数的快照。
@@ -227,12 +255,22 @@ func (r *Runner) Stats() Stats {
 // 键用 ASCII，值里的文字说明用中文：键要能被脚本直接取，说明是给人看的。
 func (r *Runner) Diag() map[string]any {
 	st := r.Stats()
-	caps := r.sink.Caps()
+	// device_size / device_color 报第一个面（有点阵屏的设备就是点阵屏），
+	// 现有界面和脚本在读这两个键；全部面另外列在 surfaces 里
+	var caps device.Caps
+	surfaces := make([]string, 0, len(r.surfaces))
+	for i, sf := range r.surfaces {
+		if i == 0 {
+			caps = sf.Caps
+		}
+		surfaces = append(surfaces, fmt.Sprintf("%s:%s:%dx%d", sf.ID, sf.Kind, sf.Caps.Width, sf.Caps.Height))
+	}
 
 	d := map[string]any{
 		"device_id":     redact(r.sink.ID()),
 		"device_size":   fmt.Sprintf("%dx%d", caps.Width, caps.Height),
 		"device_color":  string(caps.Color),
+		"surfaces":      surfaces,
 		"fps":           r.opt.FPS,
 		"uptime":        time.Since(st.StartedAt).Round(time.Second).String(),
 		"ticks":         st.Ticks,

@@ -102,7 +102,11 @@ type Keyboard struct {
 	retakes int
 }
 
-var _ device.Sink = (*Keyboard)(nil)
+var (
+	_ device.Sink      = (*Keyboard)(nil)
+	_ device.Dimmable  = (*Keyboard)(nil)
+	_ device.USBDevice = (*Keyboard)(nil)
+)
 
 // New 按一个 HID 接口构造驱动，此时还没碰设备。brightness 传 0 用默认值。
 func New(info hid.Info, vault device.Vault, brightness uint8) *Keyboard {
@@ -126,19 +130,32 @@ func (k *Keyboard) ID() string {
 	return fmt.Sprintf("atk-%04x-%s", k.info.ProductID, serial)
 }
 
-// Caps 返回设备能力。
-func (k *Keyboard) Caps() device.Caps {
-	return device.Caps{
-		Width:  width,
-		Height: height,
-		Color:  device.ColorRGB,
-		PerKey: false,
-		Text:   false,
-		// 15fps 是真机上验证过能稳定跑的帧率；更高没测过，不是测出来的上限
-		MaxFPS:   15,
-		Wireless: k.info.ProductID == pidWireless,
-	}
+// surfaceMatrix 是点阵屏这个面的 id。
+const surfaceMatrix = "matrix"
+
+// Surfaces 返回设备上的面。
+//
+// 只报点阵屏一个面。YOGO 有逐键背光，但背光同步命令还没在真机上验证过，
+// 报出来界面就会显示「背光在亮」而键盘上什么都没有，见 ADR 0004。
+func (k *Keyboard) Surfaces() []device.Surface {
+	return []device.Surface{{
+		ID:   surfaceMatrix,
+		Kind: device.SurfaceMatrix,
+		Caps: device.Caps{
+			Width:  width,
+			Height: height,
+			Color:  device.ColorRGB,
+			PerKey: false,
+			Text:   false,
+			// 15fps 是真机上验证过能稳定跑的帧率；更高没测过，不是测出来的上限
+			MaxFPS:   15,
+			Wireless: k.info.ProductID == pidWireless,
+		},
+	}}
 }
+
+// USBID 返回匹配到的接口的 VID / PID，供按键盘文件自动匹配用。
+func (k *Keyboard) USBID() (vid, pid uint16) { return k.info.VendorID, k.info.ProductID }
 
 // Open 接管设备：握手、把原始配置存进保险库、切到外部帧模式。
 func (k *Keyboard) Open(ctx context.Context) error {
@@ -196,8 +213,11 @@ func (k *Keyboard) takeOver(cfg []byte) error {
 	return k.writeConfig(cfg)
 }
 
-// Show 推一帧。
-func (k *Keyboard) Show(ctx context.Context, f device.Frame) error {
+// Show 往点阵屏上推一帧。
+func (k *Keyboard) Show(ctx context.Context, surfaceID string, f device.Frame) error {
+	if surfaceID != surfaceMatrix {
+		return fmt.Errorf("没有叫 %q 的面，这个驱动只有 %q", surfaceID, surfaceMatrix)
+	}
 	if f.W != width || f.H != height || len(f.Pix) != width*height {
 		return fmt.Errorf("帧尺寸不对: 期望 %dx%d 共 %d 格，实际 %dx%d 共 %d 格",
 			width, height, width*height, f.W, f.H, len(f.Pix))
@@ -507,4 +527,16 @@ func OpenFirst(ctx context.Context, vault device.Vault, brightness uint8) (*Keyb
 		return k, nil
 	}
 	return nil, fmt.Errorf("找到 %d 个 ATK 接口，但都没能握手成功: %w", len(cands), errors.Join(errs...))
+}
+
+// Open 是给设备注册表用的打开函数，签名对上 device.Opener。
+//
+// 不能直接把 OpenFirst 塞进注册表：它返回 *Keyboard，失败时那个 nil 指针
+// 装进接口之后就不是 nil 了，调用方判 `s != nil` 会以为打开成功。
+func Open(ctx context.Context, vault device.Vault, brightness uint8) (device.Sink, error) {
+	k, err := OpenFirst(ctx, vault, brightness)
+	if err != nil {
+		return nil, err
+	}
+	return k, nil
 }

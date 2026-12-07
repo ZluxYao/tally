@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/ZluxYao/tally/internal/device"
 	"github.com/ZluxYao/tally/internal/device/drivers/atk"
 	"github.com/ZluxYao/tally/internal/keys"
+	"github.com/ZluxYao/tally/internal/layout"
 	"github.com/ZluxYao/tally/internal/render"
 	"github.com/ZluxYao/tally/internal/rules"
 	"github.com/ZluxYao/tally/internal/runner"
@@ -37,9 +39,17 @@ const retryEvery = 3 * time.Second
 // previewFPS 是预览动画的帧率。
 const previewFPS = 15
 
-// fallbackCaps 是没连设备时界面镜像用的画布。
-// 取目前唯一支持的那块屏的规格；接入第二种设备后，这里要换成「上次连过的设备」。
+// fallbackCaps 是既没连设备、键盘文件里也没有点阵屏时，界面镜像用的画布。
+// 取 6×6 是因为图案的设计网格就是 6×6（core.PatternGrid），在它上面不失真。
 var fallbackCaps = device.Caps{Width: 6, Height: 6, Color: device.ColorRGB, MaxFPS: previewFPS}
+
+// drivers 是这个进程认得的设备驱动。加一种设备就在这里多注册一行，
+// 打开流程（drive）不用跟着改。
+func drivers() *device.Registry {
+	r := &device.Registry{}
+	r.Register("atk", atk.Open)
+	return r
+}
 
 // App 是一个跑起来的 tally。
 type App struct {
@@ -93,9 +103,24 @@ func start(version string, web fs.FS, desktop bool) (*App, error) {
 		return fail(err)
 	}
 
+	// 键盘文件读不出来不该让整个程序起不来：屏幕和 hook 照样能用，只是界面画不出键盘
+	var lib *layout.Library
+	if dir, err := config.Dir(); err == nil {
+		lib, err = layout.Load(filepath.Join(dir, "keyboards"))
+		if err != nil {
+			log.Printf("读键盘文件出错，只用内置的: %v", err)
+		}
+	}
+	if lib == nil {
+		lib, _ = layout.Load("")
+	}
+	if lib == nil {
+		lib = &layout.Library{}
+	}
+
 	agg := core.NewAggregator()
 	store := rules.NewStore(set, config.SaveRules)
-	scr := &screen{agg: agg, rules: store, cfg: cfg}
+	scr := &screen{agg: agg, rules: store, cfg: cfg, lib: lib}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &App{
@@ -135,6 +160,7 @@ func start(version string, web fs.FS, desktop bool) (*App, error) {
 		Screen:     scr,
 		Web:        web,
 		Keys:       a.keys,
+		Keyboard:   scr,
 	})
 
 	for _, watch := range watches {
@@ -150,7 +176,7 @@ func start(version string, web fs.FS, desktop bool) (*App, error) {
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
-		drive(ctx, agg, vault, store, scr)
+		drive(ctx, drivers(), agg, vault, store, scr)
 	}()
 
 	log.Printf("tally %s 已启动，界面和入口在 %s", version, a.url)
@@ -178,9 +204,9 @@ func (a *App) Stop() {
 }
 
 // drive 找键盘、接管、跑渲染循环；键盘掉了就回头重新找，直到 ctx 取消。
-func drive(ctx context.Context, agg *core.Aggregator, vault device.Vault, store *rules.Store, scr *screen) {
+func drive(ctx context.Context, reg *device.Registry, agg *core.Aggregator, vault device.Vault, store *rules.Store, scr *screen) {
 	for ctx.Err() == nil {
-		kb, err := atk.OpenFirst(ctx, vault, scr.Brightness())
+		kb, name, err := reg.OpenFirst(ctx, vault, scr.Brightness())
 		if err != nil {
 			scr.detach(err)
 			select {
@@ -191,7 +217,7 @@ func drive(ctx context.Context, agg *core.Aggregator, vault device.Vault, store 
 			continue
 		}
 
-		log.Printf("已接管键盘")
+		log.Printf("已接管键盘（驱动 %s）", name)
 		r := runner.New(agg, kb, runner.Options{Rules: store})
 		scr.attach(kb, r)
 		if err := r.Run(ctx); err != nil {
@@ -220,15 +246,16 @@ func drive(ctx context.Context, agg *core.Aggregator, vault device.Vault, store 
 type screen struct {
 	agg   *core.Aggregator
 	rules *rules.Store
+	lib   *layout.Library
 
 	mu      sync.Mutex
 	cfg     config.Config
-	kb      *atk.Keyboard
+	kb      device.Sink
 	runner  *runner.Runner
 	waiting error
 }
 
-func (s *screen) attach(kb *atk.Keyboard, r *runner.Runner) {
+func (s *screen) attach(kb device.Sink, r *runner.Runner) {
 	s.mu.Lock()
 	s.kb, s.runner, s.waiting = kb, r, nil
 	s.mu.Unlock()
@@ -264,15 +291,28 @@ func (s *screen) Diag() map[string]any {
 	return out
 }
 
-// caps 返回当前画布规格，以及有没有连着设备。
+// caps 返回界面镜像和预览用的点阵画布，以及有没有连着设备。
+//
+// 连着设备时取它报的第一个点阵面；没连时按当前键盘文件里的点阵屏模块定尺寸，
+// 这样选了别的键盘，预览就是那把键盘的屏的样子；都没有才用 fallbackCaps。
 func (s *screen) caps() (device.Caps, bool) {
 	s.mu.Lock()
 	kb := s.kb
 	s.mu.Unlock()
-	if kb == nil {
-		return fallbackCaps, false
+	if kb != nil {
+		for _, sf := range kb.Surfaces() {
+			if sf.Kind == device.SurfaceMatrix {
+				return sf.Caps, true
+			}
+		}
 	}
-	return kb.Caps(), true
+	p, _ := api.PickProfile(s.lib, s.Device(), s.Selected())
+	for _, m := range p.Modules {
+		if m.Type == layout.ModuleMatrix && m.Cols > 0 && m.Rows > 0 {
+			return device.Caps{Width: m.Cols, Height: m.Rows, Color: device.ColorRGB, MaxFPS: previewFPS}, kb != nil
+		}
+	}
+	return fallbackCaps, kb != nil
 }
 
 // Frame 实现 api.Screen。
@@ -339,7 +379,7 @@ func (s *screen) SetBrightness(b uint8) error {
 	s.mu.Lock()
 	next := s.cfg
 	next.Brightness = b
-	kb := s.kb
+	kb, _ := s.kb.(device.Dimmable)
 	// 配置是整份替换，和联动开关串行保存，避免一次操作覆盖另一次。
 	if err := config.Save(next); err != nil {
 		s.mu.Unlock()
@@ -359,4 +399,124 @@ func (s *screen) SetBrightness(b uint8) error {
 
 func picture(f device.Frame) api.Picture {
 	return api.Picture{W: f.W, H: f.H, Pix: f.Pix}
+}
+
+// Library 实现 api.Keyboard。
+func (s *screen) Library() *layout.Library { return s.lib }
+
+// Device 实现 api.Keyboard。
+func (s *screen) Device() api.KeyboardDevice {
+	s.mu.Lock()
+	kb := s.kb
+	s.mu.Unlock()
+	if kb == nil {
+		return api.KeyboardDevice{}
+	}
+	d := api.KeyboardDevice{Connected: true}
+	if u, ok := kb.(device.USBDevice); ok {
+		d.USB = true
+		d.VID, d.PID = u.USBID()
+	}
+	for _, sf := range kb.Surfaces() {
+		d.Live = append(d.Live, sf.ID)
+	}
+	return d
+}
+
+// Selected 实现 api.Keyboard。
+func (s *screen) Selected() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Keyboard
+}
+
+// Select 实现 api.Keyboard。
+func (s *screen) Select(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.cfg
+	next.Keyboard = id
+	if err := config.Save(next); err != nil {
+		return err
+	}
+	s.cfg = next
+	return nil
+}
+
+// surfaces 是一份键盘文件加上已连接设备报的面：设备报了的用设备的规格
+// （它才是真的），键盘文件里有而设备没报的照样列出来，界面靠它们预览。
+func (s *screen) surfaces(p layout.Profile) []device.Surface {
+	s.mu.Lock()
+	kb := s.kb
+	s.mu.Unlock()
+
+	var out []device.Surface
+	seen := map[string]bool{}
+	if kb != nil {
+		for _, sf := range kb.Surfaces() {
+			out = append(out, sf)
+			seen[sf.ID] = true
+		}
+	}
+	for _, sf := range profileSurfaces(p) {
+		if !seen[sf.ID] {
+			out = append(out, sf)
+			seen[sf.ID] = true
+		}
+	}
+	return out
+}
+
+// profileSurfaces 从键盘文件里算出它有哪些面：每个点阵屏模块一个 matrix 面，
+// 有带灯的键就再加一个 id 为 "keys" 的逐键背光面。
+func profileSurfaces(p layout.Profile) []device.Surface {
+	var out []device.Surface
+	for _, m := range p.Modules {
+		if m.Type != layout.ModuleMatrix || m.Cols <= 0 || m.Rows <= 0 {
+			continue
+		}
+		out = append(out, device.Surface{
+			ID: m.ID, Kind: device.SurfaceMatrix,
+			Caps: device.Caps{Width: m.Cols, Height: m.Rows, Color: device.ColorRGB, MaxFPS: previewFPS},
+		})
+	}
+	if n := p.LEDCount(); n > 0 {
+		// 按 led 下标排列；没有键占用的下标留空（W、H 为 0），见 device.KeyPos
+		pos := make([]device.KeyPos, n)
+		for _, k := range p.Keys {
+			if k.LED != nil && *k.LED >= 0 {
+				pos[*k.LED] = device.KeyPos{X: k.X, Y: k.Y, W: max(k.W, 1e-3), H: max(k.H, 1e-3)}
+			}
+		}
+		out = append(out, device.Surface{
+			ID: "keys", Kind: device.SurfaceKeys,
+			Caps: device.Caps{Width: n, Height: 1, Color: device.ColorRGB, PerKey: true, MaxFPS: previewFPS},
+			Keys: pos,
+		})
+	}
+	return out
+}
+
+// Surfaces 实现 api.Keyboard。
+func (s *screen) Surfaces(p layout.Profile) []api.SurfaceInfo {
+	sfs := s.surfaces(p)
+	out := make([]api.SurfaceInfo, 0, len(sfs))
+	for _, sf := range sfs {
+		out = append(out, api.SurfaceInfo{ID: sf.ID, Kind: string(sf.Kind), W: sf.Caps.Width, H: sf.Caps.Height})
+	}
+	return out
+}
+
+// Render 实现 api.Keyboard。和 Frame 一样是按同一套规则现算的。
+func (s *screen) Render(p layout.Profile, now time.Time) map[string]api.Picture {
+	in, since := s.rules.Resolve(s.agg.Snapshot(now), now)
+	var elapsed time.Duration
+	if !since.IsZero() {
+		elapsed = now.Sub(since)
+	}
+	out := map[string]api.Picture{}
+	for _, sf := range s.surfaces(p) {
+		out[sf.ID] = picture(render.RenderSurface(in, sf, elapsed))
+	}
+	return out
 }

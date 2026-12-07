@@ -75,6 +75,8 @@ type Options struct {
 	Web fs.FS
 	// Keys 是实体按键服务，可空（为空时按键端点回 503）。
 	Keys *keys.Service
+	// Keyboard 是键盘文件和各个面的入口，可空（为空时键盘端点回 503）。
+	Keyboard Keyboard
 }
 
 // DesktopChatControl 让桌面版向本地界面提供联动状态和开关。
@@ -98,6 +100,7 @@ type Server struct {
 	rules        *rules.Store
 	screen       Screen
 	keys         *keys.Service
+	keyboard     Keyboard
 	web          http.Handler
 	startedAt    time.Time
 	srv          *http.Server
@@ -127,6 +130,7 @@ func New(opts Options) *Server {
 		rules:        opts.Rules,
 		screen:       opts.Screen,
 		keys:         opts.Keys,
+		keyboard:     opts.Keyboard,
 		web:          newWeb(opts.Web, opts.Token),
 		startedAt:    time.Now(),
 		lastSeen:     make(map[string]time.Time),
@@ -180,6 +184,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("PUT /v1/settings", s.authed(s.handlePutSettings))
 	mux.HandleFunc("GET /v1/keys", s.authed(s.handleGetKeys))
 	mux.HandleFunc("PUT /v1/keys", s.authed(s.handlePutKeys))
+	mux.HandleFunc("GET /v1/keyboards", s.authed(s.handleGetKeyboards))
+	mux.HandleFunc("GET /v1/keyboard", s.authed(s.handleGetKeyboard))
+	mux.HandleFunc("PUT /v1/keyboard", s.authed(s.handlePutKeyboard))
+	mux.HandleFunc("GET /v1/keyboard/frame", s.authed(s.handleKeyboardFrame))
 	if s.web != nil {
 		mux.Handle("GET /", s.web)
 	}

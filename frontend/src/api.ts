@@ -107,6 +107,97 @@ export interface KeysDoc {
   actions: string[]
 }
 
+// ---- 键盘文件和多个面，见 docs/decisions/0004-键盘拆成面和控件.md 第 3、4、6 节 ----
+
+/** 键盘文件里的一个按键。坐标单位是一个键宽，沿用 QMK info.json 的写法。 */
+export interface KeyDef {
+  id: string
+  label: string
+  x: number
+  y: number
+  w: number
+  h: number
+  /** 这个键在 keys 面里的灯下标；没有灯就不出现 */
+  led?: number
+}
+
+/** 键盘上除按键以外的部件。种类以后可能变多，不认识的种类画成一个空框。 */
+export interface ModuleDef {
+  id: string
+  type: 'matrix' | 'knob' | 'macro' | (string & {})
+  x: number
+  y: number
+  w: number
+  h: number
+  /** 只有点阵屏用 */
+  cols?: number
+  rows?: number
+  /** 只有宏键用：这一组有几个键 */
+  count?: number
+}
+
+/** 一份键盘文件。 */
+export interface Profile {
+  id: string
+  name: string
+  /** device 是适配过的具体键盘（自动匹配），template 是通用配列模板（用户手选） */
+  kind: 'device' | 'template'
+  driver?: string
+  /** 灯下标在真机上核对过没有 */
+  led_verified: boolean
+  keys: KeyDef[]
+  modules?: ModuleDef[]
+}
+
+/** 支持档位：native 已适配、generic 走通用通道、preview 只能在界面上看 */
+export type Tier = 'native' | 'generic' | 'preview'
+
+/** 设备上的一块能发光的面。live 为 false 表示只在界面上预览，键盘上这块不会亮。 */
+export interface SurfaceInfo {
+  id: string
+  kind: 'matrix' | 'keys'
+  w?: number
+  h?: number
+  count?: number
+  live: boolean
+}
+
+export interface KeyboardInfo {
+  profile: Profile
+  connected: boolean
+  tier: Tier
+  surfaces: SurfaceInfo[]
+}
+
+export interface KeyboardList {
+  profiles: { id: string; name: string; kind: 'device' | 'template' }[]
+  selected: string
+}
+
+/** 一个面的一帧。matrix 面有 w、h，按行优先；keys 面有 count，按灯下标排。 */
+export interface SurfaceFrame {
+  w?: number
+  h?: number
+  count?: number
+  /** 每格 rrggbb 连在一起 */
+  pix: string
+}
+
+export interface KeyboardFrame {
+  connected: boolean
+  /** 键是面的 id */
+  surfaces: Record<string, SurfaceFrame>
+}
+
+/** 带 HTTP 状态码的错误。status 为 0 表示根本没连上。界面靠 404 判断后端版本过旧。 */
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res: Response
   try {
@@ -116,13 +207,16 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
       body: body ? JSON.stringify(body) : undefined,
     })
   } catch {
-    throw new Error('连不上 tally，它可能已经退出了。重新打开 tally 后这里会自己恢复。')
+    throw new ApiError('连不上 tally，它可能已经退出了。重新打开 tally 后这里会自己恢复。', 0)
   }
   if (res.status === 204) return undefined as T
   const data = await res.json().catch(() => null)
-  if (!res.ok) throw new Error(data?.error ?? `请求失败（${res.status}）`)
+  if (!res.ok) throw new ApiError(data?.error ?? `请求失败（${res.status}）`, res.status)
   return data as T
 }
+
+/** 后端没有这个接口：旧版 tally 把不认识的路径交给静态文件服务，回 404。 */
+export const isMissingEndpoint = (e: unknown) => e instanceof ApiError && (e.status === 404 || e.status === 405)
 
 export const api = {
   desktopChat: (app: 'chatgpt' | 'claude', enabled: boolean) => call<void>('PUT', `/v1/${app}`, { enabled }),
@@ -136,4 +230,8 @@ export const api = {
   keys: () => call<KeysDoc>('GET', '/v1/keys'),
   saveKeys: (b: Binding[]) => call<KeysDoc>('PUT', '/v1/keys', b),
   preview: (r: Rule) => call<Preview>('POST', '/v1/preview', r),
+  keyboards: () => call<KeyboardList>('GET', '/v1/keyboards'),
+  keyboard: () => call<KeyboardInfo>('GET', '/v1/keyboard'),
+  selectKeyboard: (profile: string) => call<KeyboardInfo>('PUT', '/v1/keyboard', { profile }),
+  keyboardFrame: () => call<KeyboardFrame>('GET', '/v1/keyboard/frame'),
 }

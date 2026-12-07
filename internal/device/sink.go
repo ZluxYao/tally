@@ -36,6 +36,34 @@ type Caps struct {
 	Wireless bool
 }
 
+// SurfaceKind 是面的种类，决定渲染层用哪种方式栅格化。
+type SurfaceKind string
+
+const (
+	// SurfaceMatrix 是 W×H 的像素网格：点阵屏、OLED。
+	SurfaceMatrix SurfaceKind = "matrix"
+	// SurfaceKeys 是逐键背光：N 颗灯，每颗带物理坐标。
+	SurfaceKeys SurfaceKind = "keys"
+)
+
+// KeyPos 是一颗灯在键盘上的物理位置，单位是一个键宽，沿用 QMK info.json 的写法。
+//
+// W、H 都为 0 表示「这个下标上没有灯」：键盘文件里的灯下标可能不连续，
+// 空出来的位置照样要占一个像素，否则帧里的下标就和设备上的灯对不上了。
+type KeyPos struct{ X, Y, W, H float64 }
+
+// Surface 是设备上能发光的一块东西。一台设备可以有好几个面，
+// 例如点阵屏加逐键背光，同一个意图由渲染层按面的种类各自栅格化。
+type Surface struct {
+	// ID 在设备内唯一，例如 "matrix"、"keys"。
+	ID   string
+	Kind SurfaceKind
+	// Caps 是这个面的能力。keys 面：Width = 灯数，Height = 1，PerKey = true。
+	Caps Caps
+	// Keys 只有 keys 面有，下标就是帧里的像素下标。
+	Keys []KeyPos
+}
+
 // Frame 是按某个设备的能力栅格化之后的一帧。
 type Frame struct {
 	// W、H 是这一帧的尺寸，和目标设备的 Caps 一致。
@@ -61,15 +89,16 @@ type Vault interface {
 	Recall(deviceID string) ([]byte, bool, error)
 }
 
-// Sink 是一个输出设备。
+// Sink 是一个输出设备，由若干个面组成。
 type Sink interface {
 	// ID 返回设备的稳定标识。不要用操作系统的设备路径：
 	// Windows 给 `\\?\HID#VID_...`，macOS 给 IOService 路径，格式完全不同，
 	// 而且重新插拔就会变。用 厂商/型号/序列号 拼。
 	ID() string
 
-	// Caps 返回设备能力。
-	Caps() Caps
+	// Surfaces 返回设备上的面。只报**真的驱动得了**的面：
+	// 没在真机上验证过的面报出来，界面上会显示「在亮」，键盘上却什么都没有。
+	Surfaces() []Surface
 
 	// Open 接管设备。
 	//
@@ -77,8 +106,8 @@ type Sink interface {
 	// 这样即使进程被强杀、没走还原流程，下次也能还原成用户自己的设置。
 	Open(ctx context.Context) error
 
-	// Show 推一帧。
-	Show(ctx context.Context, f Frame) error
+	// Show 往某个面上推一帧，帧的尺寸要和这个面的 Caps 一致。
+	Show(ctx context.Context, surfaceID string, f Frame) error
 
 	// Verify 核对设备是否还处于被接管的状态，掉出去了就自己抢回来。
 	//

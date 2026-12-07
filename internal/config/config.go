@@ -62,6 +62,11 @@ type Config struct {
 	// 只能靠 Load 里「先填默认值再 Unmarshal」保住。normalize 救不了它：
 	// 解析完之后 false 到底是用户配的还是字段根本不存在，已经分不出来了。
 	Restore bool `json:"restore"`
+
+	// Keyboard 是用户手选的键盘文件 id，没有设备能自动匹配时用它决定界面画哪把键盘。
+	// 空表示没选过：normalize 不给它补默认值，「用哪个模板兜底」由键盘文件库决定，
+	// 写死在这里的话库里换了模板，老用户的配置文件里还留着一个不存在的 id。
+	Keyboard string `json:"keyboard,omitempty"`
 }
 
 // Dir 返回配置目录：Windows 下是 %AppData%\tally，macOS 下是

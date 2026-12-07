@@ -4,7 +4,8 @@ import { useMemo } from 'react'
 // 原样画到网页上却接近全黑。按 gamma 提一下，镜像看起来才和真机一致。
 const GAMMA = 0.55
 
-function lift(hex: string): string {
+/** 把设备上的 rrggbb 换成网页上看着和实物一样亮的颜色。点阵和逐键背光共用。 */
+export function lift(hex: string): string {
   const ch = (i: number) => Math.round(255 * Math.pow(parseInt(hex.slice(i, i + 2), 16) / 255, GAMMA))
   return `rgb(${ch(0)} ${ch(2)} ${ch(4)})`
 }

@@ -40,7 +40,8 @@ Source ──push/poll──▶ Event ──▶ Bus ──▶ Aggregator ──�
 ## 为什么 Intent 不带分辨率
 
 `Intent` 只说「转圈圈」「对号」「进度 0.6」，不说画在多大的网格上。
-每个 sink 拿同一个 Intent，按自己的 `Caps` 栅格化。
+每个 sink 拿同一个 Intent，按自己每个面（`matrix` 点阵 / `keys` 逐键背光）的 `Caps` 各自栅格化
+（`render.Render` / `render.RenderKeys`），见 `docs/decisions/0004-键盘拆成面和控件.md`。
 
 前身项目的动画是硬编码 6×6 的，这意味着第一个接入的设备尺寸会把所有动画永久锁死。
 6×6 点阵、128×40 OLED、逐键 RGB、单颗灯，差异大到不可能共用一套像素数据。
@@ -53,7 +54,9 @@ Source ──push/poll──▶ Event ──▶ Bus ──▶ Aggregator ──�
 |---|---|---|
 | `core.Event` | `internal/core/event.go` | 语义事件，带 `Key` 分路、`TTL` 兜底 |
 | `core.Intent` | `internal/core/intent.go` | 渲染意图，与设备无关 |
-| `device.Sink` | `internal/device/sink.go` | 输出设备，含 `Caps` 和 `Verify` |
+| `device.Sink` | `internal/device/sink.go` | 输出设备，由若干个面（`Surfaces`）组成，含 `Verify` |
+| `device.Registry` | `internal/device/registry.go` | 驱动注册表，`internal/app` 启动时注册驱动 |
+| `layout.Profile` | `internal/layout/` | 键盘文件：一把键盘的键位、模块、VID/PID |
 | `source.Source` | `internal/source/source.go` | 状态来源，push 和 poll 共用 |
 
 四个地方是刻意这样设计的，各自对应前身项目踩过的坑：
