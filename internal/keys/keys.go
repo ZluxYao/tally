@@ -383,11 +383,16 @@ type KeyLive struct {
 // Live 是按键服务的实时状态，给界面显示「这个键 tally 收到没有」。
 type Live struct {
 	// BacklightSupported 表示背光能收到按键；macOS 的被动监听不提供快捷键动作。
-	BacklightSupported bool               `json:"backlight_supported"`
-	Supported          bool               `json:"supported"`
-	Reason             string             `json:"reason,omitempty"`
-	LastError          string             `json:"last_error,omitempty"`
-	Keys               map[string]KeyLive `json:"keys"`
+	BacklightSupported bool   `json:"backlight_supported"`
+	Supported          bool   `json:"supported"`
+	Reason             string `json:"reason,omitempty"`
+	LastError          string `json:"last_error,omitempty"`
+	// BacklightEvents 是监听启动以来收到的按键事件数。只有个数，不含是哪个键：
+	// 监听建成功了却一个事件都收不到（权限没给全）时，别的字段看起来全都正常。
+	BacklightEvents int64 `json:"backlight_events,omitempty"`
+	// BacklightNote 是系统层面的提示，比如还缺哪项权限。
+	BacklightNote string             `json:"backlight_note,omitempty"`
+	Keys          map[string]KeyLive `json:"keys"`
 }
 
 // Live 返回实时状态。
@@ -398,6 +403,7 @@ func (s *Service) Live() Live {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := Live{BacklightSupported: s.stop != nil, Supported: s.supported, Reason: s.reason, LastError: s.lastErr, Keys: map[string]KeyLive{}}
+	out.BacklightEvents, out.BacklightNote = backlightDiag()
 	for k, st := range s.state {
 		l := KeyLive{Pressed: st.pressed, Count: st.count}
 		if !st.last.IsZero() {

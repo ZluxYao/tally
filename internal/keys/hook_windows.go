@@ -243,3 +243,6 @@ func run(command string) error {
 	go func() { _ = cmd.Wait() }()
 	return nil
 }
+
+// backlightDiag 只有 macOS 需要：那里监听能建成功却收不到按键。
+func backlightDiag() (int64, string) { return 0, "" }

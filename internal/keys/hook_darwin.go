@@ -73,6 +73,22 @@ type macListener struct {
 }
 
 var macTarget atomic.Pointer[macListener]
+
+// macEvents 数收到的按键事件，只用于诊断，不记是哪个键。
+var macEvents atomic.Int64
+
+// backlightDiag 报告收到过多少按键事件，以及系统是否允许监听。
+func backlightDiag() (int64, string) {
+	a, err := loadMacAPI()
+	if err != nil {
+		return 0, err.Error()
+	}
+	if !a.listenAllowed() {
+		return macEvents.Load(), "系统没有授予输入监控权限（从终端启动时要授权给终端）"
+	}
+	return macEvents.Load(), ""
+}
+
 var macCallback = purego.NewCallback(func(_ uintptr, kind uint32, ev uintptr, _ uintptr) uintptr {
 	if l := macTarget.Load(); l != nil {
 		l.receive(kind, ev, time.Now())
@@ -94,6 +110,7 @@ func (l *macListener) receive(kind uint32, ev uintptr, now time.Time) {
 	if ev == 0 || (kind != macKeyDown && kind != macKeyUp && kind != macFlagsChanged) {
 		return
 	}
+	macEvents.Add(1)
 	code := l.api.eventInteger(ev, 9) // kCGKeyboardEventKeycode
 	if code < 0 || code >= int64(len(macKeys)) {
 		return
@@ -114,6 +131,12 @@ func listen(_ chan<- event, _ func(string) bool, note func(uint32, bool, bool, t
 	a, err := loadMacAPI()
 	if err != nil {
 		return nil, fmt.Errorf("加载 macOS 按键监听失败: %w", err)
+	}
+	// 没有权限时系统照样把监听建出来，只是一个按键都不送：看起来一切正常，灯就是不亮。
+	// 所以先问权限，不能等建失败了再问。
+	if !a.listenAllowed() {
+		a.requestListen()
+		return nil, fmt.Errorf("按下才亮需要输入监控权限，请在系统设置 → 隐私与安全性 → 输入监控中允许 tally（从终端启动时显示的是终端），然后重新启动 tally")
 	}
 	l := &macListener{api: a, note: note}
 	if !macTarget.CompareAndSwap(nil, l) {
