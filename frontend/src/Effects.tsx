@@ -675,6 +675,24 @@ function KeysEditor(p: {
   const borrowed = follow ? (doc.matrix[0] ?? null) : null;
   const picking = item.effect === "pick";
   const reacting = item.effect === "react";
+  const [reactiveReason, setReactiveReason] = useState("");
+  useEffect(() => {
+    let alive = true;
+    setReactiveReason("");
+    if (reacting) {
+      api.keys().then(
+        ({ live }) => {
+          if (alive && live.backlight_supported === false) {
+            setReactiveReason(live.reason ?? "当前系统无法监听背光按键。");
+          }
+        },
+        () => {},
+      );
+    }
+    return () => {
+      alive = false;
+    };
+  }, [reacting]);
   const steps = item.steps?.length ? item.steps : [[]];
   const cur = Math.min(at, steps.length - 1);
   const lit = steps[cur];
@@ -807,8 +825,12 @@ function KeysEditor(p: {
           <p className="text-sm text-dim">
             按下才亮：哪个键按下去哪个键亮，松开就暗下去。下面的预览是一段演示（没有手指可跟）；
             放到键盘上以后跟着你真实的按键走。tally 只在这个效果正在显示时才看按键，
-            只记「现在按着没有」，不保存、不记录你敲了什么。目前只有 Windows 上有效。
+            只记「现在按着没有」，不保存、不记录你敲了什么。支持 Windows 和 macOS。
+            macOS 需要在系统设置的「隐私与安全性 → 输入监控」中授权，授权后重启 tally。
           </p>
+        )}
+        {reacting && reactiveReason && (
+          <p className="text-sm text-amber-700">{reactiveReason}</p>
         )}
         {picking && (
           <div className="grid gap-3 text-sm">

@@ -307,7 +307,10 @@ func (s *Service) Start() error {
 		return err
 	}
 	s.mu.Lock()
-	s.events, s.stop, s.supported, s.reason = events, stop, true, ""
+	s.events, s.stop, s.supported, s.reason = events, stop, actionsSupported, ""
+	if !actionsSupported {
+		s.reason = errUnsupported.Error()
+	}
 	s.done = make(chan struct{})
 	s.mu.Unlock()
 
@@ -379,10 +382,12 @@ type KeyLive struct {
 
 // Live 是按键服务的实时状态，给界面显示「这个键 tally 收到没有」。
 type Live struct {
-	Supported bool               `json:"supported"`
-	Reason    string             `json:"reason,omitempty"`
-	LastError string             `json:"last_error,omitempty"`
-	Keys      map[string]KeyLive `json:"keys"`
+	// BacklightSupported 表示背光能收到按键；macOS 的被动监听不提供快捷键动作。
+	BacklightSupported bool               `json:"backlight_supported"`
+	Supported          bool               `json:"supported"`
+	Reason             string             `json:"reason,omitempty"`
+	LastError          string             `json:"last_error,omitempty"`
+	Keys               map[string]KeyLive `json:"keys"`
 }
 
 // Live 返回实时状态。
@@ -392,7 +397,7 @@ type Live struct {
 func (s *Service) Live() Live {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := Live{Supported: s.supported, Reason: s.reason, LastError: s.lastErr, Keys: map[string]KeyLive{}}
+	out := Live{BacklightSupported: s.stop != nil, Supported: s.supported, Reason: s.reason, LastError: s.lastErr, Keys: map[string]KeyLive{}}
 	for k, st := range s.state {
 		l := KeyLive{Pressed: st.pressed, Count: st.count}
 		if !st.last.IsZero() {
@@ -491,4 +496,4 @@ func (s *Service) report(err error) {
 }
 
 // errUnsupported 是还没实现监听的平台上返回的错误。
-var errUnsupported = errors.New("这个系统上还不支持实体按键（目前只做了 Windows）")
+var errUnsupported = errors.New("这个系统上还不支持实体按键动作（目前只做了 Windows）")

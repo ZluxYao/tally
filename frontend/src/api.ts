@@ -175,6 +175,7 @@ export interface KeysDoc {
   bindings: Binding[];
   live: {
     supported: boolean;
+    backlight_supported: boolean;
     reason?: string;
     last_error?: string;
     keys: Record<

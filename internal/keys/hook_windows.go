@@ -28,6 +28,8 @@ var (
 	procGetCurrentThreadId  = kernel32.NewProc("GetCurrentThreadId")
 )
 
+const actionsSupported = true
+
 const (
 	whKeyboardLL = 13
 	wmKeyDown    = 0x0100
