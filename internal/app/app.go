@@ -151,6 +151,24 @@ func start(version string, web fs.FS, desktop bool) (*App, error) {
 				enabled = cfg.Claude
 			}
 			watch := desktopchat.New(client, enabled, func(on bool) error { return scr.setDesktopChat(client, on) })
+			if client == desktopchat.Claude {
+				// Claude 桌面版的 Code 对话同时会触发 Claude Code 的 hook，见决策 0009。
+				const hookSource = "claude-code"
+				watch.Link(desktopchat.Hooks{
+					Sessions: func(now time.Time) []desktopchat.Session {
+						var out []desktopchat.Session
+						for _, e := range agg.Snapshot(now).Events {
+							if e.Source == hookSource {
+								out = append(out, desktopchat.Session{Key: e.Key, Kind: e.Kind})
+							}
+						}
+						return out
+					},
+					Viewed: func(key string) {
+						agg.Put(core.Event{Source: hookSource, Key: key, Kind: core.KindIdle})
+					},
+				})
+			}
 			watches = append(watches, watch)
 			if client == desktopchat.Claude {
 				claude = watch

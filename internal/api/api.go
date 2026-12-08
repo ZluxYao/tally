@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -83,6 +84,8 @@ type Options struct {
 type DesktopChatControl interface {
 	Status() string
 	SetEnabled(bool) error
+	// Inspect 返回窗口结构诊断，客户端改版导致识别不到时靠它定位。
+	Inspect() string
 }
 
 // Server 是本地 API 服务。
@@ -169,6 +172,8 @@ func (s *Server) routes() http.Handler {
 	// 带方法的模式（Go 1.22）顺手把「路径对、方法不对」变成 405，不用自己判。
 	mux.HandleFunc("PUT /v1/claude", s.authed(desktopChatHandler(s.claude)))
 	mux.HandleFunc("PUT /v1/chatgpt", s.authed(desktopChatHandler(s.chatgpt)))
+	mux.HandleFunc("GET /v1/diag/claude", s.authed(desktopChatInspect(s.claude)))
+	mux.HandleFunc("GET /v1/diag/chatgpt", s.authed(desktopChatInspect(s.chatgpt)))
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
 	mux.HandleFunc("POST /v1/event", s.authed(s.handleEvent))
 	mux.HandleFunc("POST /v1/hook/{source}/{action}", s.authed(s.handleHook))
@@ -479,6 +484,18 @@ func (s *Server) Publish(ev core.Event) {
 	s.mu.Unlock()
 
 	s.agg.Put(ev)
+}
+
+// desktopChatInspect 输出桌面窗口的结构诊断。对话标题在来源一侧已经换成长度。
+func desktopChatInspect(control DesktopChatControl) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if control == nil {
+			writeError(w, 503, "请使用 macOS 桌面版 tally")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, control.Inspect())
+	}
 }
 
 func desktopChatHandler(control DesktopChatControl) http.HandlerFunc {

@@ -3,6 +3,7 @@ package desktopchat
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -29,7 +30,11 @@ type Watch struct {
 	generation uint64
 	save       func(bool) error
 	wake       chan struct{}
+	link       *link
 }
+
+// Link 接上同一客户端的 hook 会话，要在 Run 之前调用。
+func (w *Watch) Link(h Hooks) { w.link = newLink(h) }
 
 // New 创建观察器；用户设置落盘成功后才启用。
 func New(client Client, enabled bool, save func(bool) error) *Watch {
@@ -45,6 +50,26 @@ func (w *Watch) ID() string { return string(w.client) }
 
 // Status 返回界面要显示的接入状态。
 func (w *Watch) Status() string { w.mu.Lock(); defer w.mu.Unlock(); return w.status }
+
+// Inspect 返回客户端窗口的结构诊断和一次采样结果；没开联动或没有授权时只说明原因。
+func (w *Watch) Inspect() string {
+	w.mu.Lock()
+	on := w.enabled
+	w.mu.Unlock()
+	if !on {
+		return "联动未开启\n"
+	}
+	if !permitted(false) {
+		return "没有辅助功能授权\n"
+	}
+	snap := sample(w.client)
+	paired := int64(-1)
+	if w.link != nil {
+		paired = w.link.pairs.Load()
+	}
+	return fmt.Sprintf("%ssample tasks=%v viewed=%q focusKnown=%t badges=%v badgeDriven=%v\npaired=%d\n",
+		inspect(w.client), snap.tasks, snap.viewed, snap.focusKnown, snap.badges, snap.badgeDriven, paired)
+}
 
 // SetEnabled 保存用户的选择，只有用户主动启用时才请求系统权限。
 func (w *Watch) SetEnabled(on bool) error {
@@ -83,10 +108,11 @@ func (w *Watch) Run(ctx context.Context, emit source.Emit) error {
 		w.mu.Unlock()
 		status := "off"
 		var snap observation
+		sampled := false
 		if on {
 			status = "permission"
 			if permitted(false) {
-				snap = sample(w.client)
+				snap, sampled = sample(w.client), true
 				status = "waiting"
 				if len(snap.tasks) > 0 {
 					status = "watching"
@@ -98,6 +124,9 @@ func (w *Watch) Run(ctx context.Context, emit source.Emit) error {
 			if generation != rev {
 				state.reset(w.ID(), emit)
 				generation = rev
+			}
+			if sampled && w.link != nil {
+				snap = w.link.step(snap, time.Now())
 			}
 			state.update(w.ID(), snap, time.Now(), emit)
 			w.status = status

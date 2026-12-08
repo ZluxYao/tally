@@ -239,7 +239,7 @@ func (s *scan) claudeBusy(buttons []objc.ID) bool {
 	for _, button := range buttons {
 		for _, attr := range []string{"AXTitle", "AXDescription"} {
 			value := s.attr(button, attr)
-			for _, label := range []string{"Stop response", "Stop Claude’s response", "Stop Claude's response", "停止回复", "停止回覆", "停止响应", "停止回應", "停止回答"} {
+			for _, label := range []string{"Stop", "停止", "Stop response", "Stop Claude’s response", "Stop Claude's response", "停止回复", "停止回覆", "停止响应", "停止回應", "停止回答"} {
 				if equal(value, label) {
 					return true
 				}
